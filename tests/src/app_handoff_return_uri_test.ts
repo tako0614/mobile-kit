@@ -152,6 +152,15 @@ test("handoff_nonce requires product and return_uri and fails closed when malfor
     ),
   ).toBeUndefined();
 
+  // Duplicated handoff parameters must fail closed (parity with takosumi).
+  for (const duplicated of [
+    "?product=yurucommu&product=takos&return_uri=yurucommu%3A%2F%2Fconnect",
+    "?product=yurucommu&return_uri=yurucommu%3A%2F%2Fconnect&return_uri=takos%3A%2F%2Fconnect",
+    "?product=yurucommu&return_uri=yurucommu%3A%2F%2Fconnect&handoff_nonce=nonce_0123456789ABCDEF&handoff_nonce=nonce_FEDCBA9876543210",
+  ]) {
+    expect(takosumiAppHandoffFromSearch(duplicated), duplicated).toBeUndefined();
+  }
+
   expect(
     createTakosumiAppConnectHref({
       handoff: {

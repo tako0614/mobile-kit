@@ -109,6 +109,12 @@ test("normalizeHostCenterInstallUrl enforces HTTPS-only origins normalized to /i
   expect(normalizeHostCenterInstallUrl("takosumi.example.com")).toBe(
     "https://takosumi.example.com/install",
   );
+  expect(normalizeHostCenterInstallUrl("selfhost.example:8443")).toBe(
+    "https://selfhost.example:8443/install",
+  );
+  expect(normalizeHostCenterInstallUrl("selfhost.example:8443/new?x=1")).toBe(
+    "https://selfhost.example:8443/install",
+  );
   expect(
     normalizeHostCenterInstallUrl("https://selfhost.example:8443/new?foo=1"),
   ).toBe("https://selfhost.example:8443/install");
@@ -121,6 +127,15 @@ test("normalizeHostCenterInstallUrl enforces HTTPS-only origins normalized to /i
   expect(() =>
     normalizeHostCenterInstallUrl("https://user:pass@takosumi.example"),
   ).toThrow("must not include credentials");
+  for (const withControl of [
+    "https://takosumi.example\t/install",
+    "https://takosumi.example/\u001f",
+    "https://takosumi.example/\u007f",
+  ]) {
+    expect(() => normalizeHostCenterInstallUrl(withControl), withControl).toThrow(
+      "control characters",
+    );
+  }
 });
 
 test("createHandoffNonce generates unique 32-char URL-safe tokens", () => {

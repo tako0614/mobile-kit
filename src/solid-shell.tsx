@@ -24,7 +24,7 @@ import type {
   MobileSessionUnlockOptions,
   NativeBridge,
 } from "./types.ts";
-import { normalizeHostUrl } from "./url.ts";
+import { normalizeHostCenterInstallUrl, normalizeHostUrl } from "./url.ts";
 import { isFirstTimeMobileHost } from "./known-hosts.ts";
 import {
   createMobileHostRouteUrl,
@@ -273,13 +273,21 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
       );
       return;
     }
-    setCustomHostCenterError(undefined);
     try {
-      await controller.openHostCenter({ hostCenterOrigin: customOrigin });
+      normalizeHostCenterInstallUrl(customOrigin);
     } catch {
       setCustomHostCenterError(
         props.copy.customHostCenterInvalidMessage ??
           "https:// から始まる Takosumi のURLを入力してください。",
+      );
+      return;
+    }
+    setCustomHostCenterError(undefined);
+    try {
+      await controller.openHostCenter({ hostCenterOrigin: customOrigin });
+    } catch (error) {
+      setCustomHostCenterError(
+        mobileErrorMessage(error, "Takosumi を開けませんでした。"),
       );
     }
   }

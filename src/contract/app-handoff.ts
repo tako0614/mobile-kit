@@ -82,6 +82,13 @@ export function takosumiAppHandoffFromSearch(
   const params = new URLSearchParams(
     search.startsWith("?") ? search : `?${search}`,
   );
+  if (
+    params.getAll("product").length > 1 ||
+    params.getAll("return_uri").length > 1 ||
+    params.getAll("handoff_nonce").length > 1
+  ) {
+    return undefined;
+  }
   const product = parseTakosumiAppProductKey(params.get("product"));
   if (!product) return undefined;
   const returnUri = parseTakosumiAppReturnUri(params.get("return_uri"));

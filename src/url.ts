@@ -116,10 +116,12 @@ export async function openMobileHostRoute(
 export function normalizeHostCenterInstallUrl(input: string): string {
   const raw = input.trim();
   if (!raw) throw new Error("Host Center origin is required.");
-  if (/[\r\n\0]/u.test(raw)) {
+  if (/[\u0000-\u001f\u007f]/u.test(raw)) {
     throw new Error("Host Center origin must not contain control characters.");
   }
-  const withScheme = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`;
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/iu.test(raw);
+  const looksLikeHostPort = /^[^/?#:@]+:\d+(?:[/?#]|$)/u.test(raw);
+  const withScheme = hasScheme && !looksLikeHostPort ? raw : `https://${raw}`;
   let url: URL;
   try {
     url = new URL(withScheme);
