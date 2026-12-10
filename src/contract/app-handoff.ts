@@ -1,11 +1,27 @@
 export const TAKOSUMI_APP_HANDOFF_PUBLIC_PATH = "/install" as const;
 export const TAKOSUMI_APP_HANDOFF_DASHBOARD_PATH = "/new" as const;
 
+/**
+ * Custom URL scheme for the "install into your own home Takosumi" deep link.
+ * Canonical spec: takosumi/docs/reference/app-handoff.md and
+ * takos-control/docs/integration/app-install-roundtrip.md.
+ */
+export const TAKOSUMI_APP_INSTALL_SCHEME = "web+takosumi" as const;
+export const TAKOSUMI_APP_INSTALL_SCHEME_ACTION = "install" as const;
+export const TAKOSUMI_APP_INSTALL_SCHEME_BASE =
+  `${TAKOSUMI_APP_INSTALL_SCHEME}:${TAKOSUMI_APP_INSTALL_SCHEME_ACTION}` as const;
+export const TAKOSUMI_APP_INSTALL_HANDLER_TEMPLATE =
+  `${TAKOSUMI_APP_HANDOFF_PUBLIC_PATH}?handoff=%s` as const;
+export const TAKOSUMI_APP_INSTALL_SCHEME_MAX_LENGTH = 4096 as const;
+export const TAKOSUMI_APP_HANDOFF_NONCE_PATTERN =
+  /^[A-Za-z0-9._-]{16,128}$/;
+
 export type TakosumiAppProductKey = string;
 
 export interface TakosumiAppHandoff {
   readonly product: TakosumiAppProductKey;
   readonly returnUri: string;
+  readonly handoffNonce?: string;
 }
 
 export interface CreateTakosumiAppHandoffUrlInput {
@@ -13,9 +29,13 @@ export interface CreateTakosumiAppHandoffUrlInput {
   readonly baseUrl: string;
   readonly product?: TakosumiAppProductKey;
   readonly returnUri?: string;
+  readonly handoffNonce?: string;
   readonly source?: string;
   readonly git?: string;
   readonly ref?: string;
+  /** Git repository subtree captured by Source sync. Omitted means `.`. */
+  readonly sourcePath?: string;
+  /** OpenTofu module hint relative to the captured Source subtree. */
   readonly path?: string;
   readonly name?: string;
 }
@@ -28,6 +48,34 @@ export interface CreateTakosumiAppConnectHrefInput {
   readonly setupTicket?: string;
 }
 
+export type CreateTakosumiAppInstallSchemeInput = Omit<
+  CreateTakosumiAppHandoffUrlInput,
+  "baseUrl"
+>;
+
+export interface TakosumiAppInstallSchemeFields {
+  readonly git?: string;
+  readonly source?: string;
+  readonly ref?: string;
+  readonly sourcePath?: string;
+  readonly path?: string;
+  readonly name?: string;
+  readonly product?: TakosumiAppProductKey;
+  readonly returnUri?: string;
+  readonly handoffNonce?: string;
+}
+
+export interface TakosumiInstallHandoff extends TakosumiAppInstallSchemeFields {
+  /**
+   * Normalized `https://<host>` origin when received from a Universal Link or
+   * Android App Link (`https://<host>/install?...`). Undefined for host-agnostic
+   * `takosumi://install?...` links.
+   */
+  readonly targetHostUrl?: string;
+  /** Canonical same-origin `/install?...` route built only from validated fields. */
+  readonly installPath: string;
+}
+
 export function takosumiAppHandoffFromSearch(
   search: string,
 ): TakosumiAppHandoff | undefined {
@@ -37,7 +85,12 @@ export function takosumiAppHandoffFromSearch(
   const product = parseTakosumiAppProductKey(params.get("product"));
   if (!product) return undefined;
   const returnUri = parseTakosumiAppReturnUri(params.get("return_uri"));
-  return returnUri ? { product, returnUri } : undefined;
+  if (!returnUri) return undefined;
+  const rawNonce = params.get("handoff_nonce");
+  if (rawNonce == null) return { product, returnUri };
+  const handoffNonce = parseTakosumiAppHandoffNonce(rawNonce);
+  if (!handoffNonce) return undefined;
+  return { product, returnUri, handoffNonce };
 }
 
 export function appendTakosumiAppHandoff(
@@ -51,6 +104,11 @@ export function appendTakosumiAppHandoff(
   const product = parseTakosumiAppProductKey(handoff.product);
   const returnUri = parseTakosumiAppReturnUri(handoff.returnUri);
   if (!product || !returnUri) return path;
+  let handoffNonce: string | undefined;
+  if (handoff.handoffNonce !== undefined) {
+    handoffNonce = parseTakosumiAppHandoffNonce(handoff.handoffNonce);
+    if (!handoffNonce) return path;
+  }
 
   try {
     const base = "https://takosumi.invalid";
@@ -58,6 +116,11 @@ export function appendTakosumiAppHandoff(
     if (url.origin !== base) return path;
     url.searchParams.set("product", product);
     url.searchParams.set("return_uri", returnUri);
+    if (handoffNonce) {
+      url.searchParams.set("handoff_nonce", handoffNonce);
+    } else {
+      url.searchParams.delete("handoff_nonce");
+    }
     return `${url.pathname}${url.search}${url.hash}`;
   } catch {
     return path;
@@ -73,10 +136,12 @@ export function createTakosumiAppHandoffUrl(
     "git",
     "installConfigId",
     "ref",
+    "sourcePath",
     "path",
     "name",
     "product",
     "return_uri",
+    "handoff_nonce",
   ]) {
     url.searchParams.delete(key);
   }
@@ -93,7 +158,19 @@ export function createTakosumiAppHandoffUrl(
   if (!source && !git) {
     throw new Error("App handoff URL requires git or source.");
   }
+  const sourcePath = optionalInstallDirectoryPath(
+    input.sourcePath,
+    "App handoff sourcePath",
+  );
+  const path = optionalInstallDirectoryPath(input.path, "App handoff path");
+  const ref = optionalQueryValue(input.ref, "App handoff ref");
+  const name = optionalQueryValue(input.name, "App handoff name");
 
+  if (input.handoffNonce != null && (!input.product || !input.returnUri)) {
+    throw new Error(
+      "App handoff handoff_nonce requires product and return_uri.",
+    );
+  }
   if (input.product || input.returnUri) {
     const product = requireTakosumiAppProductKey(
       input.product ?? "",
@@ -104,12 +181,19 @@ export function createTakosumiAppHandoffUrl(
       "return_uri",
       requireTakosumiAppReturnUri(input.returnUri ?? ""),
     );
+    if (input.handoffNonce != null) {
+      url.searchParams.set(
+        "handoff_nonce",
+        requireTakosumiAppHandoffNonce(input.handoffNonce),
+      );
+    }
   }
   if (source) url.searchParams.set("source", source);
   if (!source && git) url.searchParams.set("git", git);
-  if (input.ref != null) url.searchParams.set("ref", input.ref);
-  if (input.path != null) url.searchParams.set("path", input.path);
-  if (input.name) url.searchParams.set("name", input.name);
+  if (ref) url.searchParams.set("ref", ref);
+  if (sourcePath) url.searchParams.set("sourcePath", sourcePath);
+  if (path) url.searchParams.set("path", path);
+  if (name) url.searchParams.set("name", name);
   return url.toString();
 }
 
@@ -120,6 +204,11 @@ export function createTakosumiAppConnectHref(
   const returnUri = parseTakosumiAppReturnUri(input.handoff.returnUri);
   const hostUrl = normalizeTakosumiAppHandoffHostUrl(input.hostUrl);
   if (!product || !returnUri || !hostUrl) return undefined;
+  let handoffNonce: string | undefined;
+  if (input.handoff.handoffNonce !== undefined) {
+    handoffNonce = parseTakosumiAppHandoffNonce(input.handoff.handoffNonce);
+    if (!handoffNonce) return undefined;
+  }
 
   const url = new URL(returnUri);
   url.searchParams.set("host_url", hostUrl);
@@ -128,7 +217,168 @@ export function createTakosumiAppConnectHref(
   if (input.capsuleId) url.searchParams.set("capsule_id", input.capsuleId);
   if (input.setupTicket)
     url.searchParams.set("setup_ticket", input.setupTicket);
+  if (handoffNonce) url.searchParams.set("handoff_nonce", handoffNonce);
   return url.toString();
+}
+
+export function createTakosumiAppInstallScheme(
+  input: CreateTakosumiAppInstallSchemeInput,
+): string {
+  const source = safeQueryValue(input.source);
+  const git = safeQueryValue(input.git);
+  if (source && git) {
+    throw new Error("Install scheme requires exactly one of git or source.");
+  }
+  if (!source && !git) {
+    throw new Error("Install scheme requires git or source.");
+  }
+  const sourcePath = optionalInstallDirectoryPath(
+    input.sourcePath,
+    "Install scheme sourcePath",
+  );
+  const path = optionalInstallDirectoryPath(input.path, "Install scheme path");
+  const ref = optionalQueryValue(input.ref, "Install scheme ref");
+  const name = optionalQueryValue(input.name, "Install scheme name");
+  if (input.handoffNonce != null && (!input.product || !input.returnUri)) {
+    throw new Error(
+      "Install scheme handoff_nonce requires product and return_uri.",
+    );
+  }
+  const url = new URL(TAKOSUMI_APP_INSTALL_SCHEME_BASE);
+  if (input.product || input.returnUri) {
+    url.searchParams.set(
+      "product",
+      requireTakosumiAppProductKey(input.product ?? "", "Install scheme product"),
+    );
+    url.searchParams.set(
+      "return_uri",
+      requireTakosumiAppReturnUri(input.returnUri ?? ""),
+    );
+    if (input.handoffNonce != null) {
+      url.searchParams.set(
+        "handoff_nonce",
+        requireTakosumiAppHandoffNonce(input.handoffNonce),
+      );
+    }
+  }
+  if (source) url.searchParams.set("source", source);
+  if (!source && git) url.searchParams.set("git", git);
+  if (ref) url.searchParams.set("ref", ref);
+  if (sourcePath) url.searchParams.set("sourcePath", sourcePath);
+  if (path) url.searchParams.set("path", path);
+  if (name) url.searchParams.set("name", name);
+  return url.toString();
+}
+
+export function parseTakosumiAppInstallScheme(
+  raw: unknown,
+): TakosumiAppInstallSchemeFields | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > TAKOSUMI_APP_INSTALL_SCHEME_MAX_LENGTH ||
+    hasUnsafeBytes(trimmed)
+  ) {
+    return undefined;
+  }
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== `${TAKOSUMI_APP_INSTALL_SCHEME}:`) return undefined;
+  if (url.pathname !== TAKOSUMI_APP_INSTALL_SCHEME_ACTION) return undefined;
+  if (url.hash) return undefined;
+  return parseWhitelistedInstallSearchParams(url.searchParams);
+}
+
+/**
+ * Parse an incoming Takosumi `/install` handoff URL from either:
+ * - an HTTPS Universal Link / Android App Link (`https://<host>/install?...`), or
+ * - the Takosumi app custom scheme (`takosumi://install?...`).
+ *
+ * Enforces the strict 9-parameter whitelist from `app-install-roundtrip.md` and
+ * fails closed if any recognized parameter is malformed, duplicated, or paired
+ * improperly (`product` with `return_uri`, `handoff_nonce` only with both).
+ */
+export function parseTakosumiInstallHandoffUrl(
+  raw: unknown,
+): TakosumiInstallHandoff | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > TAKOSUMI_APP_INSTALL_SCHEME_MAX_LENGTH ||
+    hasUnsafeBytes(trimmed)
+  ) {
+    return undefined;
+  }
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (url.username || url.password || url.hash) return undefined;
+
+  let targetHostUrl: string | undefined;
+  if (url.protocol === "https:") {
+    if (!url.hostname) return undefined;
+    if (
+      url.pathname !== TAKOSUMI_APP_HANDOFF_PUBLIC_PATH &&
+      url.pathname !== `${TAKOSUMI_APP_HANDOFF_PUBLIC_PATH}/`
+    ) {
+      return undefined;
+    }
+    targetHostUrl = normalizeTakosumiAppHandoffHostUrl(url.origin);
+    if (!targetHostUrl) return undefined;
+  } else if (url.protocol === "takosumi:") {
+    if (url.hostname !== TAKOSUMI_APP_INSTALL_SCHEME_ACTION) return undefined;
+    if (url.pathname !== "" && url.pathname !== "/") return undefined;
+  } else {
+    return undefined;
+  }
+
+  const fields = parseWhitelistedInstallSearchParams(url.searchParams);
+  if (!fields) return undefined;
+
+  const routeParams = new URLSearchParams();
+  if (fields.source) routeParams.set("source", fields.source);
+  if (!fields.source && fields.git) routeParams.set("git", fields.git);
+  if (fields.ref) routeParams.set("ref", fields.ref);
+  if (fields.sourcePath) routeParams.set("sourcePath", fields.sourcePath);
+  if (fields.path) routeParams.set("path", fields.path);
+  if (fields.name) routeParams.set("name", fields.name);
+  if (fields.product && fields.returnUri) {
+    routeParams.set("product", fields.product);
+    routeParams.set("return_uri", fields.returnUri);
+    if (fields.handoffNonce) {
+      routeParams.set("handoff_nonce", fields.handoffNonce);
+    }
+  }
+
+  return {
+    ...(targetHostUrl ? { targetHostUrl } : {}),
+    ...fields,
+    installPath: `${TAKOSUMI_APP_HANDOFF_PUBLIC_PATH}?${routeParams.toString()}`,
+  };
+}
+
+export function parseTakosumiAppHandoffNonce(
+  value: unknown,
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed !== value) return undefined;
+  return TAKOSUMI_APP_HANDOFF_NONCE_PATTERN.test(trimmed) ? trimmed : undefined;
+}
+
+export function requireTakosumiAppHandoffNonce(value: string): string {
+  const nonce = parseTakosumiAppHandoffNonce(value);
+  if (nonce) return nonce;
+  throw new Error("App handoff handoff_nonce is invalid.");
 }
 
 export function parseTakosumiAppProductKey(
@@ -245,6 +495,85 @@ export function takosumiAppProductLabel(product: string): string {
     .join(" ");
 }
 
+function parseWhitelistedInstallSearchParams(
+  params: URLSearchParams,
+): TakosumiAppInstallSchemeFields | undefined {
+  const allowed = new Set([
+    "source",
+    "git",
+    "ref",
+    "sourcePath",
+    "path",
+    "name",
+    "product",
+    "return_uri",
+    "handoff_nonce",
+  ]);
+  for (const key of params.keys()) {
+    if (!allowed.has(key) || params.getAll(key).length !== 1) return undefined;
+  }
+
+  let invalid = false;
+  const field = (key: string): string | undefined => {
+    if (!params.has(key)) return undefined;
+    const raw = params.get(key) ?? undefined;
+    const value = safeQueryValue(raw);
+    if (!value || value !== raw) {
+      invalid = true;
+      return undefined;
+    }
+    return value;
+  };
+
+  const source = field("source");
+  const git = field("git");
+  const ref = field("ref");
+  const sourcePath = field("sourcePath");
+  const path = field("path");
+  const name = field("name");
+  if (
+    (sourcePath !== undefined &&
+      !isCanonicalRepositoryDirectoryPath(sourcePath)) ||
+    (path !== undefined && !isCanonicalRepositoryDirectoryPath(path))
+  ) {
+    invalid = true;
+  }
+
+  let product: TakosumiAppProductKey | undefined;
+  if (params.has("product")) {
+    product = parseTakosumiAppProductKey(params.get("product"));
+    if (!product) invalid = true;
+  }
+  let returnUri: string | undefined;
+  if (params.has("return_uri")) {
+    returnUri = parseTakosumiAppReturnUri(params.get("return_uri"));
+    if (!returnUri) invalid = true;
+  }
+  let handoffNonce: string | undefined;
+  if (params.has("handoff_nonce")) {
+    handoffNonce = parseTakosumiAppHandoffNonce(params.get("handoff_nonce"));
+    if (!handoffNonce) invalid = true;
+  }
+
+  if (invalid) return undefined;
+  if (source && git) return undefined;
+  if (!source && !git) return undefined;
+  if (Boolean(product) !== Boolean(returnUri)) return undefined;
+  if (handoffNonce && (!product || !returnUri)) return undefined;
+
+  return {
+    ...(git ? { git } : {}),
+    ...(source ? { source } : {}),
+    ...(ref ? { ref } : {}),
+    ...(sourcePath ? { sourcePath } : {}),
+    ...(path ? { path } : {}),
+    ...(name ? { name } : {}),
+    ...(product ? { product } : {}),
+    ...(returnUri ? { returnUri } : {}),
+    ...(handoffNonce ? { handoffNonce } : {}),
+  };
+}
+
 function parseBoundedString(value: unknown, maxLength: number): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -256,6 +585,50 @@ function safeQueryValue(value: string | undefined): string | undefined {
   const parsed = parseBoundedString(value, 4096);
   if (!parsed || hasUnsafeBytes(parsed)) return undefined;
   return parsed;
+}
+
+function optionalQueryValue(
+  value: string | undefined,
+  label: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  const parsed = safeQueryValue(value);
+  if (!parsed) throw new Error(`${label} is invalid.`);
+  if (parsed !== value) throw new Error(`${label} is invalid.`);
+  return parsed;
+}
+
+function optionalInstallDirectoryPath(
+  value: string | undefined,
+  label: string,
+): string | undefined {
+  const parsed = optionalQueryValue(value, label);
+  if (parsed === undefined) return undefined;
+  if (!isCanonicalRepositoryDirectoryPath(parsed)) {
+    throw new Error(`${label} is invalid.`);
+  }
+  return parsed;
+}
+
+function isCanonicalRepositoryDirectoryPath(value: unknown): value is string {
+  if (
+    typeof value !== "string" ||
+    !value ||
+    value.trim() !== value ||
+    value.length > 1_024 ||
+    value.startsWith("/") ||
+    value.startsWith("./") ||
+    value.endsWith("/") ||
+    value.includes("\\") ||
+    value.includes("\0") ||
+    /^[A-Za-z]:/u.test(value)
+  ) {
+    return false;
+  }
+  if (value === ".") return true;
+  return !value
+    .split("/")
+    .some((segment) => !segment || segment === "." || segment === "..");
 }
 
 function hasUnsafeBytes(value: string): boolean {

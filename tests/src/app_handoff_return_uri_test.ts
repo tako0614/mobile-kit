@@ -1,7 +1,16 @@
 import { expect, test } from "bun:test";
 import {
+  appendTakosumiAppHandoff,
+  createTakosumiAppConnectHref,
+  createTakosumiAppHandoffUrl,
+  createTakosumiAppInstallScheme,
   isSafeLinkHref,
+  parseTakosumiAppHandoffNonce,
+  parseTakosumiAppInstallScheme,
   parseTakosumiAppReturnUri,
+  parseTakosumiInstallHandoffUrl,
+  requireTakosumiAppHandoffNonce,
+  takosumiAppHandoffFromSearch,
 } from "../../src/contract/app-handoff.ts";
 
 // Codex finding 768f98d2 (unsafe app handoff return_uri can create JavaScript
@@ -50,4 +59,153 @@ test("isSafeLinkHref fails closed but keeps ordinary links", () => {
   expect(isSafeLinkHref("/settings")).toBe(true);
   expect(isSafeLinkHref("https://example.test/x")).toBe(true);
   expect(isSafeLinkHref("notesapp://connect")).toBe(true);
+});
+
+test("handoff_nonce validation enforces 16..128 URL-safe characters", () => {
+  const valid = "AbCdEf0123456789._-xyz";
+  expect(parseTakosumiAppHandoffNonce(valid)).toBe(valid);
+  expect(requireTakosumiAppHandoffNonce(valid)).toBe(valid);
+  expect(parseTakosumiAppHandoffNonce("a".repeat(16))).toBe("a".repeat(16));
+  expect(parseTakosumiAppHandoffNonce("a".repeat(128))).toBe("a".repeat(128));
+
+  for (const invalid of [
+    "",
+    "too-short-15chr",
+    "a".repeat(129),
+    "has space inside 1234",
+    "bad/char/0123456789",
+    "bad?char=0123456789",
+    "newline\n0123456789ab",
+    " leading-space-01234",
+  ]) {
+    expect(parseTakosumiAppHandoffNonce(invalid)).toBeUndefined();
+    expect(() => requireTakosumiAppHandoffNonce(invalid)).toThrow(
+      "handoff_nonce is invalid",
+    );
+  }
+});
+
+test("handoff_nonce survives search, append, install URL, scheme, and connect href", () => {
+  const nonce = "nonce_0123456789ABCDEF";
+  const installUrl = createTakosumiAppHandoffUrl({
+    baseUrl: "https://app.takosumi.com/install",
+    git: "https://github.com/takos-inc/yurucommu.git",
+    sourcePath: "apps/web",
+    path: "deploy/takoform-edge-v1",
+    product: "yurucommu",
+    returnUri: "yurucommu://connect",
+    handoffNonce: nonce,
+  });
+  const parsedUrl = new URL(installUrl);
+  expect(parsedUrl.searchParams.get("sourcePath")).toBe("apps/web");
+  expect(parsedUrl.searchParams.get("path")).toBe("deploy/takoform-edge-v1");
+  expect(parsedUrl.searchParams.get("handoff_nonce")).toBe(nonce);
+
+  const handoff = takosumiAppHandoffFromSearch(parsedUrl.search);
+  expect(handoff).toEqual({
+    product: "yurucommu",
+    returnUri: "yurucommu://connect",
+    handoffNonce: nonce,
+  });
+
+  const appended = appendTakosumiAppHandoff("/new?git=x", handoff);
+  expect(new URL(`https://example.test${appended}`).searchParams.get("handoff_nonce")).toBe(nonce);
+
+  const connectHref = createTakosumiAppConnectHref({
+    handoff: handoff!,
+    hostUrl: "https://commu.example/feed",
+    runId: "run_1",
+    capsuleId: "cap_1",
+  });
+  expect(connectHref).toBe(
+    `yurucommu://connect?host_url=https%3A%2F%2Fcommu.example&product=yurucommu&run_id=run_1&capsule_id=cap_1&handoff_nonce=${nonce}`,
+  );
+
+  const scheme = createTakosumiAppInstallScheme({
+    git: "https://github.com/takos-inc/yurucommu.git",
+    path: "deploy/takoform-edge-v1",
+    product: "yurucommu",
+    returnUri: "yurucommu://connect",
+    handoffNonce: nonce,
+  });
+  expect(parseTakosumiAppInstallScheme(scheme)).toEqual({
+    git: "https://github.com/takos-inc/yurucommu.git",
+    path: "deploy/takoform-edge-v1",
+    product: "yurucommu",
+    returnUri: "yurucommu://connect",
+    handoffNonce: nonce,
+  });
+});
+
+test("handoff_nonce requires product and return_uri and fails closed when malformed", () => {
+  expect(() =>
+    createTakosumiAppHandoffUrl({
+      baseUrl: "https://app.takosumi.com/install",
+      git: "https://github.com/takos-inc/yurucommu.git",
+      handoffNonce: "nonce_0123456789ABCDEF",
+    }),
+  ).toThrow("handoff_nonce requires product and return_uri");
+
+  expect(
+    takosumiAppHandoffFromSearch(
+      "?product=yurucommu&return_uri=yurucommu%3A%2F%2Fconnect&handoff_nonce=short",
+    ),
+  ).toBeUndefined();
+
+  expect(
+    createTakosumiAppConnectHref({
+      handoff: {
+        product: "yurucommu",
+        returnUri: "yurucommu://connect",
+        handoffNonce: "bad!",
+      },
+      hostUrl: "https://commu.example",
+    }),
+  ).toBeUndefined();
+});
+
+test("parseTakosumiInstallHandoffUrl accepts HTTPS /install and takosumi://install with strict whitelist", () => {
+  const nonce = "nonce_0123456789ABCDEF";
+  const universal = parseTakosumiInstallHandoffUrl(
+    `https://app.takosumi.com/install?git=https%3A%2F%2Fgithub.com%2Ftakos-inc%2Fyurucommu.git&path=deploy%2Ftakoform-edge-v1&product=yurucommu&return_uri=yurucommu%3A%2F%2Fconnect&handoff_nonce=${nonce}`,
+  );
+  expect(universal).toEqual({
+    targetHostUrl: "https://app.takosumi.com",
+    git: "https://github.com/takos-inc/yurucommu.git",
+    path: "deploy/takoform-edge-v1",
+    product: "yurucommu",
+    returnUri: "yurucommu://connect",
+    handoffNonce: nonce,
+    installPath: `/install?git=https%3A%2F%2Fgithub.com%2Ftakos-inc%2Fyurucommu.git&path=deploy%2Ftakoform-edge-v1&product=yurucommu&return_uri=yurucommu%3A%2F%2Fconnect&handoff_nonce=${nonce}`,
+  });
+
+  const customScheme = parseTakosumiInstallHandoffUrl(
+    `takosumi://install?git=https%3A%2F%2Fgithub.com%2Ftakos-inc%2Ftakos.git&path=deploy%2Ftakoform-edge-v1&product=takos&return_uri=takos%3A%2F%2Fconnect&handoff_nonce=${nonce}`,
+  );
+  expect(customScheme).toEqual({
+    git: "https://github.com/takos-inc/takos.git",
+    path: "deploy/takoform-edge-v1",
+    product: "takos",
+    returnUri: "takos://connect",
+    handoffNonce: nonce,
+    installPath: `/install?git=https%3A%2F%2Fgithub.com%2Ftakos-inc%2Ftakos.git&path=deploy%2Ftakoform-edge-v1&product=takos&return_uri=takos%3A%2F%2Fconnect&handoff_nonce=${nonce}`,
+  });
+
+  for (const rejected of [
+    "http://app.takosumi.com/install?git=https://github.com/acme/app.git",
+    "https://app.takosumi.com/new?git=https://github.com/acme/app.git",
+    "https://user:pass@app.takosumi.com/install?git=https://github.com/acme/app.git",
+    "https://app.takosumi.com/install?git=https://github.com/acme/app.git#frag",
+    "https://app.takosumi.com/install?git=https://github.com/acme/app.git&unknown=1",
+    "https://app.takosumi.com/install?git=https://github.com/acme/a.git&git=https://github.com/acme/b.git",
+    "https://app.takosumi.com/install?git=https://github.com/acme/app.git&source=src_1",
+    "https://app.takosumi.com/install?product=takos&return_uri=takos://connect",
+    "https://app.takosumi.com/install?git=https://github.com/acme/app.git&handoff_nonce=nonce_0123456789ABCDEF",
+    "https://app.takosumi.com/install?git=https://github.com/acme/app.git&product=takos&return_uri=javascript://x/%0Aalert(1)//",
+    "https://app.takosumi.com/install?git=https://github.com/acme/app.git&path=../escape",
+    "takosumi://app?url=https%3A%2F%2Fapp.example%2F",
+    "takosumi://install/extra?git=https://github.com/acme/app.git",
+  ]) {
+    expect(parseTakosumiInstallHandoffUrl(rejected), rejected).toBeUndefined();
+  }
 });

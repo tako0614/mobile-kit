@@ -3,6 +3,7 @@ import {
   copyMobileText,
   createDirectDeployHref,
   createFirstRunActions,
+  createHostCenterHref,
   createMobileReturnUri,
   type MobileProductAdapter,
 } from "../../src/index.ts";
@@ -144,4 +145,22 @@ test("provider event ids open the notification inbox when no route is present", 
       },
     }),
   ).toBe("/runs/run-1");
+});
+
+test("createHostCenterHref passes source.path, handoff_nonce, and custom Takosumi origin override", () => {
+  const nonce = "nonce_0123456789ABCDEF";
+  const custom = createHostCenterHref({
+    adapter,
+    returnUri: "takos://connect",
+    handoffNonce: nonce,
+    hostCenterOriginOverride: "selfhost.takosumi.example",
+  });
+  const parsed = new URL(custom);
+  expect(parsed.origin).toBe("https://selfhost.takosumi.example");
+  expect(parsed.pathname).toBe("/install");
+  expect(parsed.searchParams.get("git")).toBe("https://github.com/acme/takos.git");
+  expect(parsed.searchParams.get("path")).toBe("deploy/opentofu");
+  expect(parsed.searchParams.get("product")).toBe("takos");
+  expect(parsed.searchParams.get("return_uri")).toBe("takos://connect");
+  expect(parsed.searchParams.get("handoff_nonce")).toBe(nonce);
 });

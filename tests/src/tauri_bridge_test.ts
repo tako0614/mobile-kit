@@ -1293,6 +1293,73 @@ test("rejected native initialization: keystore password load can be retried on t
   await rejectsThenSharesSuccessfulInitialization(password, () => calls, failure, expected);
 });
 
+test("openSystemUrl opens URLs through the OS handler without inAppBrowser even when preferInAppBrowser is true", async () => {
+  const opened: Array<[string, string | undefined]> = [];
+  const storeValues = new Map<string, unknown>();
+  const originalNavigator = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "navigator",
+  );
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" },
+  });
+  try {
+    const bridge = createTauriPluginNativeBridge({
+      appName: "Yurucommu",
+      storePath: "yurucommu-mobile.json",
+      isTauriRuntime: () => true,
+      preferInAppBrowser: true,
+      deepLink: {
+        async getCurrent() {
+          return null;
+        },
+        async onOpenUrl() {
+          return () => {};
+        },
+      },
+      opener: {
+        async openUrl(url, openWith) {
+          opened.push([String(url), openWith]);
+        },
+      },
+      store: {
+        async load() {
+          return {
+            async get<T>(key: string) {
+              return storeValues.get(key) as T | undefined;
+            },
+            async set(key: string, value: unknown) {
+              storeValues.set(key, value);
+            },
+            async delete(key: string) {
+              return storeValues.delete(key);
+            },
+            async save() {},
+          };
+        },
+      },
+    });
+
+    await bridge.openExternalUrl("https://idp.example/authorize");
+    await bridge.openSystemUrl?.(
+      "https://app.takosumi.com/install?git=https%3A%2F%2Fgithub.com%2Ftakos-inc%2Fyurucommu.git",
+    );
+
+    expect(opened).toEqual([
+      ["https://idp.example/authorize", "inAppBrowser"],
+      [
+        "https://app.takosumi.com/install?git=https%3A%2F%2Fgithub.com%2Ftakos-inc%2Fyurucommu.git",
+        undefined,
+      ],
+    ]);
+  } finally {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, "navigator", originalNavigator);
+    }
+  }
+});
+
 function memorySecureStore() {
   const values = new Map<string, string>();
   return {

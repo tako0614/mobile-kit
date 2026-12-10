@@ -55,15 +55,28 @@ import {
   type FirstRunAction,
 } from "./shell.ts";
 import { isMobileAbortError, mobileErrorMessage } from "./error.ts";
+import { parseTakosumiAppHandoffNonce } from "./contract/app-handoff.ts";
 import {
+  createHandoffNonce,
   normalizeHostUrl,
   openMobileHostRoute,
   type MobileHostRouteHandoff,
 } from "./url.ts";
 
+const HANDOFF_NONCE_TTL_MS = 30 * 60 * 1000;
+
+interface PendingHandoffNonceRecord {
+  readonly nonce: string;
+  readonly expiresAt: number;
+}
+
 export interface MobileClientState<Home = unknown> {
   readonly connectInput: string;
   readonly connectPayload?: MobileConnectPayload;
+  /** True when the current discovered connect handoff matched our one-time nonce. */
+  readonly roundtripVerified: boolean;
+  /** Optional user-entered HTTPS origin overriding the default Host Center. */
+  readonly hostCenterOriginOverride: string;
   readonly knownHosts: readonly MobileKnownHost[];
   /** Saved (host, account) sessions, most recently used first. */
   readonly accounts: readonly MobileAccountSummary[];
@@ -142,6 +155,7 @@ export interface MobileClientCopy {
   readonly accountMissingStatus?: string;
   readonly addAccountStatus?: string;
   readonly alreadyConnectedStatus?: string;
+  readonly roundtripVerifiedStatus?: string;
 }
 
 export interface MobilePushRegistrationCallbackInput {
@@ -159,6 +173,8 @@ export interface CreateMobileClientControllerOptions<Home = unknown> {
   readonly adapter: MobileProductAdapter;
   readonly nativeBridge: NativeBridge;
   readonly fetch?: FetchLike;
+  /** Optional clock override for deterministic TTL verification in tests. */
+  readonly now?: () => number;
   /** Overrides adapter.oidcScopes for this controller instance. */
   readonly oidcScopes?: readonly string[];
   readonly loadHome?: (session: MobileSession) => Promise<Home>;
@@ -204,6 +220,7 @@ export interface MobileClientController<Home = unknown> {
     listener: (state: MobileClientState<Home>) => void,
   ) => () => void;
   readonly setConnectInput: (input: string) => void;
+  readonly setHostCenterOriginOverride: (origin: string) => void;
   readonly start: () => Promise<void>;
   readonly stop: () => void;
   readonly handleLaunchPayload: (payload: string) => Promise<void>;
@@ -212,7 +229,9 @@ export interface MobileClientController<Home = unknown> {
   readonly connectKnownHost: (hostUrl: string) => Promise<void>;
   readonly forgetKnownHost: (hostUrl: string) => Promise<void>;
   readonly clearKnownHosts: () => Promise<void>;
-  readonly openHostCenter: () => Promise<void>;
+  readonly openHostCenter: (input?: {
+    readonly hostCenterOrigin?: string;
+  }) => Promise<void>;
   readonly startSignIn: () => Promise<MobileClientActionResult>;
   readonly completeSignIn: (callbackUrl: string) => Promise<void>;
   readonly signInWithPassword: (password: string) => Promise<void>;
@@ -240,11 +259,15 @@ export function createMobileClientController<Home = unknown>(
   options: CreateMobileClientControllerOptions<Home>,
 ): MobileClientController<Home> {
   const signOutCleanupTimeoutMs = 5_000;
+  const now = options.now ?? Date.now;
+  const handoffNonceStorageKey = `takos.mobile.handoff_nonce.${options.adapter.product}`;
   const actions = createFirstRunActions(options.adapter);
   const copy = createClientCopy(options);
   const listeners = new Set<(state: MobileClientState<Home>) => void>();
   let state: MobileClientState<Home> = {
     connectInput: "",
+    roundtripVerified: false,
+    hostCenterOriginOverride: "",
     knownHosts: [],
     accounts: [],
     addingAccount: false,
@@ -255,6 +278,7 @@ export function createMobileClientController<Home = unknown>(
     pushStatus: "",
     pushLoading: false,
   };
+  let pendingHandoffNonce: PendingHandoffNonceRecord | undefined;
   let launchPayloadUnlisten: (() => void | Promise<void>) | undefined;
   let launchPayloadRemoval: Promise<void> | undefined;
   // A native registration can outlive stop() before returning its removal
@@ -273,6 +297,79 @@ export function createMobileClientController<Home = unknown>(
     state = { ...state, ...next };
     const snapshot = controller.getState();
     for (const listener of listeners) listener(snapshot);
+  }
+
+  async function savePendingHandoffNonce(nonce: string) {
+    const record: PendingHandoffNonceRecord = {
+      nonce,
+      expiresAt: now() + HANDOFF_NONCE_TTL_MS,
+    };
+    pendingHandoffNonce = record;
+    try {
+      await options.nativeBridge.storage?.set(
+        handoffNonceStorageKey,
+        JSON.stringify(record),
+      );
+    } catch {
+      // Ephemeral verification token: keep the in-memory copy even if
+      // device-persistent storage is unavailable.
+    }
+  }
+
+  async function clearPendingHandoffNonce() {
+    pendingHandoffNonce = undefined;
+    try {
+      await options.nativeBridge.storage?.delete(handoffNonceStorageKey);
+    } catch {
+      // Best-effort cleanup of non-credential ephemeral state.
+    }
+  }
+
+  async function loadPendingHandoffNonce(): Promise<
+    PendingHandoffNonceRecord | undefined
+  > {
+    let record = pendingHandoffNonce;
+    if (!record) {
+      try {
+        const raw = await options.nativeBridge.storage?.get(
+          handoffNonceStorageKey,
+        );
+        if (raw) {
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          const parsedNonce = parseTakosumiAppHandoffNonce(parsed.nonce);
+          if (
+            parsedNonce &&
+            typeof parsed.expiresAt === "number" &&
+            Number.isFinite(parsed.expiresAt)
+          ) {
+            record = { nonce: parsedNonce, expiresAt: parsed.expiresAt };
+          } else {
+            await clearPendingHandoffNonce();
+            return undefined;
+          }
+        }
+      } catch {
+        await clearPendingHandoffNonce();
+        return undefined;
+      }
+    }
+    if (!record) return undefined;
+    if (now() > record.expiresAt) {
+      await clearPendingHandoffNonce();
+      return undefined;
+    }
+    return record;
+  }
+
+  async function consumeMatchingHandoffNonce(
+    candidate: string | undefined,
+  ): Promise<boolean> {
+    if (!candidate) return false;
+    const pending = await loadPendingHandoffNonce();
+    if (!pending) return false;
+    if (!constantTimeStringEqual(pending.nonce, candidate)) return false;
+    await clearPendingHandoffNonce();
+    return true;
   }
 
   async function clearSessionAfterRefreshFailure(
@@ -381,7 +478,11 @@ export function createMobileClientController<Home = unknown>(
       // keep a discovery only when it names a different host, such as a connect
       // link that arrived meanwhile.
       ...(state.discovery && sameHost(state.discovery.hostUrl, session.hostUrl)
-        ? { discovery: undefined, connectPayload: undefined }
+        ? {
+            discovery: undefined,
+            connectPayload: undefined,
+            roundtripVerified: false,
+          }
         : {}),
       addingAccount: false,
       lockedSession: undefined,
@@ -966,6 +1067,7 @@ export function createMobileClientController<Home = unknown>(
     publish({
       status: copy.checkingStatus,
       connectPayload: undefined,
+      roundtripVerified: false,
       discovery: undefined,
       connectionRetryHost: undefined,
       ...(preservePendingRoute ? {} : { pendingRoute: undefined }),
@@ -993,9 +1095,15 @@ export function createMobileClientController<Home = unknown>(
         !state.addingAccount &&
         normalizeHostUrl(connected.hostUrl) === payload.hostUrl
       ) {
+        if (payload.handoffNonce) {
+          await consumeMatchingHandoffNonce(payload.handoffNonce);
+        }
         // A connect link for the host already in use just opens the app: there
         // is nothing to sign in to or switch, so no "another host" prompt.
-        publish({ status: copy.alreadyConnectedStatus });
+        publish({
+          status: copy.alreadyConnectedStatus,
+          roundtripVerified: false,
+        });
         return "already-connected";
       }
       if (!preservePendingRoute && !payload.setupTicket) {
@@ -1015,12 +1123,19 @@ export function createMobileClientController<Home = unknown>(
         discovery,
         options.adapter.requiredHostCapabilities,
       );
+      const roundtripVerified = await consumeMatchingHandoffNonce(
+        payload.handoffNonce,
+      );
+      if (connectEpoch !== connectionEpoch) return "superseded";
       publish({
         connectPayload: payload,
+        roundtripVerified,
         discovery,
         status: payload.setupTicket
           ? `${copy.discoveredStatus} Unverified setup reference received.`
-          : copy.discoveredStatus,
+          : roundtripVerified
+            ? copy.roundtripVerifiedStatus
+            : copy.discoveredStatus,
       });
       return "discovered";
     } catch (error) {
@@ -1055,6 +1170,7 @@ export function createMobileClientController<Home = unknown>(
     invalidateSessionLifecycle();
     publish({
       connectPayload: undefined,
+      roundtripVerified: false,
       discovery: undefined,
       pendingRoute: undefined,
       session: undefined,
@@ -1134,6 +1250,9 @@ export function createMobileClientController<Home = unknown>(
     },
     setConnectInput(input) {
       publish({ connectInput: input, connectionRetryHost: undefined });
+    },
+    setHostCenterOriginOverride(origin) {
+      publish({ hostCenterOriginOverride: origin });
     },
     async start() {
       if (started) return;
@@ -1305,13 +1424,28 @@ export function createMobileClientController<Home = unknown>(
         status: copy.knownHostsClearedStatus,
       });
     },
-    async openHostCenter() {
-      await options.nativeBridge.openExternalUrl(
-        createHostCenterHref({
-          adapter: options.adapter,
-          returnUri: createMobileReturnUri(options.adapter),
-        }),
-      );
+    async openHostCenter(input) {
+      const originOverride =
+        input?.hostCenterOrigin !== undefined
+          ? input.hostCenterOrigin
+          : state.hostCenterOriginOverride;
+      const handoffNonce = createHandoffNonce();
+      const href = createHostCenterHref({
+        adapter: options.adapter,
+        returnUri: createMobileReturnUri(options.adapter),
+        handoffNonce,
+        hostCenterOriginOverride: originOverride,
+      });
+      await savePendingHandoffNonce(handoffNonce);
+      const openSystem =
+        options.nativeBridge.openSystemUrl ??
+        options.nativeBridge.openExternalUrl;
+      try {
+        await openSystem(href);
+      } catch (error) {
+        await clearPendingHandoffNonce();
+        throw error;
+      }
     },
     async startSignIn() {
       const current = state.discovery;
@@ -1589,7 +1723,12 @@ export function createMobileClientController<Home = unknown>(
     },
     async switchAccount(accountId) {
       if (accountId === state.activeAccountId && (state.session || state.lockedSession)) {
-        publish({ addingAccount: false, discovery: undefined, connectPayload: undefined });
+        publish({
+          addingAccount: false,
+          discovery: undefined,
+          connectPayload: undefined,
+          roundtripVerified: false,
+        });
         return;
       }
       const switchEpoch = sessionLifecycleEpoch;
@@ -1634,6 +1773,7 @@ export function createMobileClientController<Home = unknown>(
         addingAccount: false,
         discovery: undefined,
         connectPayload: undefined,
+        roundtripVerified: false,
         home: undefined,
         homeStatus: "",
       });
@@ -1653,6 +1793,7 @@ export function createMobileClientController<Home = unknown>(
         addingAccount: true,
         discovery: undefined,
         connectPayload: undefined,
+        roundtripVerified: false,
         connectInput: "",
         status: copy.addAccountStatus,
       });
@@ -1665,6 +1806,7 @@ export function createMobileClientController<Home = unknown>(
         addingAccount: false,
         discovery: undefined,
         connectPayload: undefined,
+        roundtripVerified: false,
         // A route that was waiting for this host is dropped with it, so it
         // does not open later when that host is chosen for another reason.
         pendingRoute: undefined,
@@ -1879,7 +2021,19 @@ function createClientCopy(
     alreadyConnectedStatus:
       options.copy?.alreadyConnectedStatus ??
       `この${hostNoun}にはすでに接続しています。`,
+    roundtripVerifiedStatus:
+      options.copy?.roundtripVerifiedStatus ??
+      "Takosumi から接続先を受け取りました。",
   };
+}
+
+function constantTimeStringEqual(left: string, right: string): boolean {
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let i = 0; i < left.length; i += 1) {
+    diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 function shouldLockRestoredSession(

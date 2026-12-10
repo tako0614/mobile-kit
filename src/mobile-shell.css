@@ -918,6 +918,42 @@ input {
   font-weight: 700;
 }
 
+.handoff-pill.roundtrip-verified {
+  justify-self: start;
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--shell-border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--shell-card));
+  color: var(--shell-strong);
+}
+
+.host-center-custom {
+  border: 1px solid var(--shell-border);
+  border-radius: 16px;
+  padding: 10px 14px;
+  background: color-mix(in srgb, var(--shell-card) 85%, transparent);
+}
+
+.host-center-custom > summary {
+  cursor: pointer;
+  color: var(--shell-muted);
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.host-center-custom-form {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.host-center-custom-form > label {
+  font-size: 0.78rem;
+}
+
+.host-center-custom-error {
+  color: var(--shell-strong);
+  font-size: 0.8rem;
+}
+
 dl {
   display: grid;
   gap: 10px;

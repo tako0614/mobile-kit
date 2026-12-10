@@ -23,6 +23,7 @@ export interface MobileHostCenterSource {
   readonly source?: string;
   readonly git?: string;
   readonly ref?: string;
+  readonly sourcePath?: string;
   readonly path?: string;
   readonly name?: string;
 }
@@ -85,6 +86,7 @@ export interface MobileConnectPayload {
   readonly hostUrl: string;
   readonly product?: MobileProductKind;
   readonly setupTicket?: string;
+  readonly handoffNonce?: string;
 }
 
 export interface MobileRoutePayload {
@@ -404,6 +406,13 @@ export interface NativeBridge {
     handler: (payload: string) => void,
   ) => Promise<() => void | Promise<void>>;
   readonly openExternalUrl: (url: string) => Promise<void>;
+  /**
+   * Opens a URL through the operating system handler (iOS `UIApplication.open` /
+   * Android `ACTION_VIEW`) without an in-app browser sheet, so Universal Links
+   * and Android App Links can route to an installed app and fall back to the
+   * system browser when it is absent.
+   */
+  readonly openSystemUrl?: (url: string) => Promise<void>;
   readonly scanConnectionPayload?: () => Promise<string | undefined>;
   readonly requestLocalNotificationPermission?: () => Promise<boolean>;
   readonly sendLocalNotification?: (

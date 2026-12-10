@@ -1,6 +1,9 @@
 import type { MobileClipboardText, MobileProductAdapter } from "./types.ts";
-import { createTakosumiHostCenterUrl } from "./url.ts";
-import { requireSecureWebUrl } from "./url.ts";
+import {
+  createTakosumiHostCenterUrl,
+  normalizeHostCenterInstallUrl,
+  requireSecureWebUrl,
+} from "./url.ts";
 import { requireMobileProductKey } from "./product-key.ts";
 
 export interface FirstRunAction {
@@ -67,6 +70,8 @@ export function createDirectDeployHref(adapter: MobileProductAdapter): string {
 export function createHostCenterHref(input: {
   readonly adapter: MobileProductAdapter;
   readonly returnUri: string;
+  readonly handoffNonce?: string;
+  readonly hostCenterOriginOverride?: string;
 }): string {
   if (!input.adapter.hostCenterLabel) {
     throw new Error("Host Center action is not configured for this app.");
@@ -74,17 +79,22 @@ export function createHostCenterHref(input: {
   if (!input.adapter.hostCenterSource) {
     throw new Error("Host Center source is not configured for this app.");
   }
-  if (!input.adapter.hostCenterUrl) {
+  const override = input.hostCenterOriginOverride?.trim();
+  const hostCenterUrl = override
+    ? normalizeHostCenterInstallUrl(override)
+    : input.adapter.hostCenterUrl;
+  if (!hostCenterUrl) {
     throw new Error("Host Center URL is not configured for this app.");
   }
   return createTakosumiHostCenterUrl({
-    hostCenterUrl: input.adapter.hostCenterUrl,
+    hostCenterUrl,
     product: requireMobileProductKey(
       input.adapter.hostCenterProduct ?? input.adapter.product,
       "Host Center product",
     ),
     source: input.adapter.hostCenterSource,
     returnUri: input.returnUri,
+    handoffNonce: input.handoffNonce,
   });
 }
 

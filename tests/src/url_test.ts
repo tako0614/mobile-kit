@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
 import {
+  createHandoffNonce,
   createMobileConnectUrl,
   createMobileHostRouteUrl,
   createTakosumiHostCenterUrl,
   hostEndpoint,
+  normalizeHostCenterInstallUrl,
   normalizeHostUrl,
+  TAKOSUMI_APP_HANDOFF_NONCE_PATTERN,
 } from "../../src/index.ts";
 
 test("normalizeHostUrl canonicalizes host origins", () => {
@@ -99,5 +102,59 @@ test("createMobileHostRouteUrl opens only same-origin host routes", () => {
   );
   expect(() => createMobileHostRouteUrl(session, "//evil.example")).toThrow(
     "absolute same-origin path",
+  );
+});
+
+test("normalizeHostCenterInstallUrl enforces HTTPS-only origins normalized to /install", () => {
+  expect(normalizeHostCenterInstallUrl("takosumi.example.com")).toBe(
+    "https://takosumi.example.com/install",
+  );
+  expect(
+    normalizeHostCenterInstallUrl("https://selfhost.example:8443/new?foo=1"),
+  ).toBe("https://selfhost.example:8443/install");
+  expect(() =>
+    normalizeHostCenterInstallUrl("http://localhost:8787"),
+  ).toThrow("must use https");
+  expect(() =>
+    normalizeHostCenterInstallUrl("javascript:alert(1)"),
+  ).toThrow("must use https");
+  expect(() =>
+    normalizeHostCenterInstallUrl("https://user:pass@takosumi.example"),
+  ).toThrow("must not include credentials");
+});
+
+test("createHandoffNonce generates unique 32-char URL-safe tokens", () => {
+  const first = createHandoffNonce();
+  const second = createHandoffNonce();
+  expect(first).toHaveLength(32);
+  expect(first).toMatch(TAKOSUMI_APP_HANDOFF_NONCE_PATTERN);
+  expect(second).toMatch(TAKOSUMI_APP_HANDOFF_NONCE_PATTERN);
+  expect(first).not.toBe(second);
+});
+
+test("createTakosumiHostCenterUrl and createMobileConnectUrl carry handoff_nonce", () => {
+  const nonce = "nonce_0123456789ABCDEF";
+  const installHref = createTakosumiHostCenterUrl({
+    hostCenterUrl: "https://operator.example/install",
+    product: "yurucommu",
+    source: {
+      git: "https://github.com/takos-inc/yurucommu.git",
+      path: "deploy/takoform-edge-v1",
+    },
+    returnUri: "yurucommu://connect",
+    handoffNonce: nonce,
+  });
+  const parsed = new URL(installHref);
+  expect(parsed.searchParams.get("path")).toBe("deploy/takoform-edge-v1");
+  expect(parsed.searchParams.get("handoff_nonce")).toBe(nonce);
+
+  const connectHref = createMobileConnectUrl({
+    scheme: "yurucommu",
+    hostUrl: "https://commu.example",
+    product: "yurucommu",
+    handoffNonce: nonce,
+  });
+  expect(connectHref).toBe(
+    `yurucommu://connect?host_url=https%3A%2F%2Fcommu.example&product=yurucommu&handoff_nonce=${nonce}`,
   );
 });

@@ -5,6 +5,7 @@ import type {
   MobileRoutePayload,
 } from "./types.ts";
 import { isMobileProductKind } from "./contract/mobile.ts";
+import { parseTakosumiAppHandoffNonce } from "./contract/app-handoff.ts";
 import { requireMobileProductKey } from "./product-key.ts";
 import { normalizeHostUrl } from "./url.ts";
 import { assertSafeMobileRoutePath } from "./route-safety.ts";
@@ -30,6 +31,9 @@ export function parseMobileConnectInput(input: string): MobileConnectPayload {
           : typeof parsed.setupTicket === "string"
             ? parsed.setupTicket
             : undefined,
+      handoffNonce: parseTakosumiAppHandoffNonce(
+        parsed.handoff_nonce ?? parsed.handoffNonce,
+      ),
     });
   }
 
@@ -48,6 +52,10 @@ export function parseMobileConnectInput(input: string): MobileConnectPayload {
         url.searchParams.get("setup_ticket") ??
         url.searchParams.get("setupTicket") ??
         undefined,
+      handoffNonce: parseTakosumiAppHandoffNonce(
+        url.searchParams.get("handoff_nonce") ??
+          url.searchParams.get("handoffNonce"),
+      ),
     });
   }
 
@@ -118,11 +126,13 @@ function normalizePayload(payload: {
   readonly hostUrl: string;
   readonly product?: MobileProductKind;
   readonly setupTicket?: string;
+  readonly handoffNonce?: string;
 }): MobileConnectPayload {
   return {
     hostUrl: normalizeHostUrl(payload.hostUrl),
     product: payload.product,
     setupTicket: payload.setupTicket,
+    ...(payload.handoffNonce ? { handoffNonce: payload.handoffNonce } : {}),
   };
 }
 

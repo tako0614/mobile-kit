@@ -77,6 +77,14 @@ export function createBrowserNativeBridge(
       }
       windowRef.location.href = url;
     },
+    async openSystemUrl(url) {
+      if (!windowRef) return;
+      if (windowRef.open) {
+        windowRef.open(url, "_blank", "noopener,noreferrer");
+        return;
+      }
+      windowRef.location.href = url;
+    },
   };
 }
 

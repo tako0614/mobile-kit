@@ -437,6 +437,9 @@ export function createTauriPluginNativeBridge(
         : undefined;
       await options.opener.openUrl(url, openWith);
     },
+    async openSystemUrl(url) {
+      await options.opener.openUrl(url);
+    },
     scanConnectionPayload: barcodeScannerAdapter
       ? async () => await barcodeScannerAdapter.scanConnectionPayload()
       : undefined,

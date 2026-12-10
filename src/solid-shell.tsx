@@ -124,6 +124,13 @@ export interface MobileShellCopy<Home> {
   readonly signInUnavailableMessage?: string;
   readonly signInUnavailableHelpUrl?: string;
   readonly signInUnavailableHelpLabel?: string;
+  /** Shown on a discovered host whose connect handoff matched our one-time nonce. */
+  readonly roundtripVerifiedBanner?: string;
+  /** Compact disclosure toggle for choosing a self-hosted Takosumi origin. */
+  readonly customHostCenterToggleLabel?: string;
+  readonly customHostCenterPlaceholder?: string;
+  readonly customHostCenterApplyLabel?: string;
+  readonly customHostCenterInvalidMessage?: string;
 }
 
 export interface MobileClientShellProps<Home> {
@@ -198,6 +205,9 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
   >();
   const [password, setPassword] = createSignal("");
   const [accountsOpen, setAccountsOpen] = createSignal(false);
+  const [customHostCenterError, setCustomHostCenterError] = createSignal<
+    string | undefined
+  >();
   const [setupMode, setSetupMode] = createSignal<"choices" | "manual">(
     "choices",
   );
@@ -245,8 +255,33 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
   async function selectAction(
     actionId: (typeof controller.actions)[number]["id"],
   ) {
+    if (actionId === "host") {
+      setCustomHostCenterError(undefined);
+      await controller.openHostCenter({ hostCenterOrigin: "" });
+      return;
+    }
     const result = await controller.selectAction(actionId);
     if (result.focusInput) inputRef?.focus();
+  }
+
+  async function openCustomHostCenter() {
+    const customOrigin = state().hostCenterOriginOverride.trim();
+    if (!customOrigin) {
+      setCustomHostCenterError(
+        props.copy.customHostCenterInvalidMessage ??
+          "https:// から始まる Takosumi のURLを入力してください。",
+      );
+      return;
+    }
+    setCustomHostCenterError(undefined);
+    try {
+      await controller.openHostCenter({ hostCenterOrigin: customOrigin });
+    } catch {
+      setCustomHostCenterError(
+        props.copy.customHostCenterInvalidMessage ??
+          "https:// から始まる Takosumi のURLを入力してください。",
+      );
+    }
   }
 
   async function startSignIn() {
@@ -541,6 +576,55 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                 <span class="setup-choice-arrow">›</span>
               </button>
               </section>
+              <Show when={hostCenterAction()}>
+                <details class="host-center-custom">
+                  <summary>
+                    {props.copy.customHostCenterToggleLabel ??
+                      "別の Takosumi を使う"}
+                  </summary>
+                  <form
+                    class="host-center-custom-form"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void openCustomHostCenter();
+                    }}
+                  >
+                    <label for="host-center-origin-input">
+                      {props.copy.customHostCenterToggleLabel ??
+                        "別の Takosumi を使う"}
+                    </label>
+                    <input
+                      id="host-center-origin-input"
+                      name="host-center-origin"
+                      inputMode="url"
+                      autocapitalize="none"
+                      autocomplete="url"
+                      value={state().hostCenterOriginOverride}
+                      placeholder={
+                        props.copy.customHostCenterPlaceholder ??
+                        "https://takosumi.example.com"
+                      }
+                      onInput={(event) => {
+                        setCustomHostCenterError(undefined);
+                        controller.setHostCenterOriginOverride(
+                          event.currentTarget.value,
+                        );
+                      }}
+                    />
+                    <Show when={customHostCenterError()}>
+                      {(message) => (
+                        <p class="status host-center-custom-error" role="alert">
+                          {message()}
+                        </p>
+                      )}
+                    </Show>
+                    <button type="submit" class="secondary">
+                      {props.copy.customHostCenterApplyLabel ??
+                        "この Takosumi で始める"}
+                    </button>
+                  </form>
+                </details>
+              </Show>
             </div>
           </Show>
 
@@ -704,6 +788,12 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
         {(current) => (
           <section class="result-panel">
             <h2>{props.copy.discoveredHeading}</h2>
+            <Show when={state().roundtripVerified}>
+              <p class="handoff-pill roundtrip-verified" role="status">
+                {props.copy.roundtripVerifiedBanner ??
+                  "Takosumi から接続先を受け取りました"}
+              </p>
+            </Show>
             <FirstTimeHostWarning hostUrl={current().hostUrl} />
             <Show when={props.copy.discoveryDetailsLabel}>
               <p>{current().hostUrl}</p>
@@ -839,6 +929,12 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
               {props.copy.discoveredWhileSignedInHeading ??
                 "別の接続先が見つかりました"}
             </h2>
+            <Show when={state().roundtripVerified}>
+              <p class="handoff-pill roundtrip-verified" role="status">
+                {props.copy.roundtripVerifiedBanner ??
+                  "Takosumi から接続先を受け取りました"}
+              </p>
+            </Show>
             <p>{found().hostUrl}</p>
             <FirstTimeHostWarning hostUrl={found().hostUrl} />
             <div class="panel-actions">
