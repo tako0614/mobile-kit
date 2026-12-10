@@ -161,6 +161,31 @@ test("the latest connection attempt wins and aborts older discovery", async () =
   );
 });
 
+test("failed discovery can retry the validated host without keeping a stale target", async () => {
+  let online = false;
+  const fixture = fixtureFetch();
+  const controller = createMobileClientController({
+    adapter,
+    nativeBridge: memoryBridge(),
+    fetch: (input, init) => online ? fixture(input, init) : Promise.resolve(new Response(null, { status: 503 })),
+  });
+
+  await controller.handleLaunchPayload(
+    "takos://connect?host_url=https%3A%2F%2Fhost.example&product=takos",
+  );
+  expect(controller.getState().connectionRetryHost).toBe("https://host.example");
+  expect(controller.getState().discovery).toBeUndefined();
+  controller.setConnectInput("https://other.example");
+  expect(controller.getState().connectionRetryHost).toBeUndefined();
+  await controller.connectKnownHost("https://host.example");
+  const retry = controller.getState().connectionRetryHost;
+  expect(retry).toBe("https://host.example");
+  online = true;
+  await controller.connectKnownHost(retry!);
+  expect(controller.getState().discovery?.hostUrl).toBe("https://host.example");
+  expect(controller.getState().connectionRetryHost).toBeUndefined();
+});
+
 test("start can be retried after initialization fails", async () => {
   let getLaunchPayloadCalls = 0;
   let shouldFail = true;

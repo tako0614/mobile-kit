@@ -85,6 +85,10 @@ export interface MobileShellCopy<Home> {
   readonly knownHostsClearLabel?: string;
   readonly knownHostForgetLabel?: (host: MobileKnownHost) => string;
   readonly discoveredHeading: string;
+  readonly oidcSignInLabel?: string;
+  readonly discoveryDetailsLabel?: string;
+  readonly connectRetryLabel?: string;
+  readonly connectRetryStatus?: string;
   readonly homeFallbackTitle: string;
   readonly lockedSessionTitle?: string;
   readonly unlockSessionLabel?: string;
@@ -329,6 +333,41 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
       </Show>
     );
   }
+  function DiscoveryDetails(details: { discovery: HostDiscovery; compact?: boolean }) {
+    return (
+      <dl>
+        <Show when={!details.compact}>
+          <div>
+            <dt>Host</dt>
+            <dd>{details.discovery.hostUrl}</dd>
+          </div>
+        </Show>
+        <div>
+          <dt>Product</dt>
+          <dd>{details.discovery.detectedProduct ?? props.adapter.product}</dd>
+        </div>
+        <Show when={!details.compact && state().connectPayload?.setupTicket}>
+          <div>
+            <dt>Setup reference</dt>
+            <dd>
+              <span class="handoff-pill">
+                Unverified setup reference received.
+              </span>
+            </dd>
+          </div>
+        </Show>
+        <Show when={details.discovery.oidcIssuer}>
+          {(issuer) => (
+            <div>
+              <dt>OIDC issuer</dt>
+              <dd>{issuer()}</dd>
+            </div>
+          )}
+        </Show>
+      </dl>
+    );
+  }
+
   const showSetup = () =>
     (!state().session || state().addingAccount) && !state().lockedSession;
   const savedAccountForHost = (hostUrl: string | undefined) => {
@@ -623,39 +662,49 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
         </section>
       </Show>
 
+      <Show
+        when={showSetup() && setupMode() === "choices" && props.copy.connectRetryLabel
+          ? state().connectionRetryHost
+          : undefined}
+      >
+        {(host) => (
+          <section class="result-panel">
+            <p class="status" role="status">
+              {props.copy.connectRetryStatus ?? "接続できませんでした。"}
+            </p>
+            <button
+              type="button"
+              class="secondary"
+              onClick={() => void connectKnownHost(host())}
+            >
+              {props.copy.connectRetryLabel}
+            </button>
+          </section>
+        )}
+      </Show>
+
       <Show when={showSetup() ? state().discovery : undefined}>
         {(current) => (
           <section class="result-panel">
             <h2>{props.copy.discoveredHeading}</h2>
             <FirstTimeHostWarning hostUrl={current().hostUrl} />
-            <dl>
-              <div>
-                <dt>Host</dt>
-                <dd>{current().hostUrl}</dd>
-              </div>
-              <div>
-                <dt>Product</dt>
-                <dd>{current().detectedProduct ?? props.adapter.product}</dd>
-              </div>
+            <Show when={props.copy.discoveryDetailsLabel}>
+              <p>{current().hostUrl}</p>
               <Show when={state().connectPayload?.setupTicket}>
-                <div>
-                  <dt>Setup reference</dt>
-                  <dd>
-                    <span class="handoff-pill">
-                      Unverified setup reference received.
-                    </span>
-                  </dd>
-                </div>
+                <p class="handoff-pill">Unverified setup reference received.</p>
               </Show>
-              <Show when={current().oidcIssuer}>
-                {(issuer) => (
-                  <div>
-                    <dt>OIDC issuer</dt>
-                    <dd>{issuer()}</dd>
-                  </div>
-                )}
-              </Show>
-            </dl>
+            </Show>
+            <Show
+              when={props.copy.discoveryDetailsLabel}
+              fallback={<DiscoveryDetails discovery={current()} />}
+            >
+              {(label) => (
+                <details>
+                  <summary>{label()}</summary>
+                  <DiscoveryDetails discovery={current()} compact />
+                </details>
+              )}
+            </Show>
             <Show
               when={
                 customSignInHandles(current()) ||
@@ -664,7 +713,7 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
               }
             >
               <button type="button" class="primary" onClick={startSignIn}>
-                Sign in with OIDC
+                {props.copy.oidcSignInLabel ?? "Sign in with OIDC"}
               </button>
             </Show>
             <Show when={mobileClientMissing(current())}>

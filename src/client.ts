@@ -72,6 +72,8 @@ export interface MobileClientState<Home = unknown> {
   readonly addingAccount: boolean;
   readonly status: string;
   readonly discovery?: HostDiscovery;
+  /** A validated URL whose discovery failed without an outstanding handoff. */
+  readonly connectionRetryHost?: string;
   readonly pendingRoute?: MobileRoutePayload;
   readonly session?: MobileSession;
   readonly lockedSession?: MobileSession;
@@ -923,8 +925,10 @@ export function createMobileClientController<Home = unknown>(
       status: copy.checkingStatus,
       connectPayload: undefined,
       discovery: undefined,
+      connectionRetryHost: undefined,
       ...(preservePendingRoute ? {} : { pendingRoute: undefined }),
     });
+    let retryHost: string | undefined;
     try {
       const payload = parseMobileConnectInput(input);
       const acceptedProducts = options.adapter.acceptAnyConnectProduct
@@ -951,6 +955,9 @@ export function createMobileClientController<Home = unknown>(
         // is nothing to sign in to or switch, so no "another host" prompt.
         publish({ status: copy.alreadyConnectedStatus });
         return "already-connected";
+      }
+      if (!preservePendingRoute && !payload.setupTicket) {
+        retryHost = payload.hostUrl;
       }
       const discovery = await discoverHost({
         hostUrl: payload.hostUrl,
@@ -984,6 +991,7 @@ export function createMobileClientController<Home = unknown>(
       }
       publish({
         connectPayload: undefined,
+        connectionRetryHost: retryHost,
         status: mobileErrorMessage(error, "Host connection failed."),
       });
       return "failed";
@@ -1083,7 +1091,7 @@ export function createMobileClientController<Home = unknown>(
       };
     },
     setConnectInput(input) {
-      publish({ connectInput: input });
+      publish({ connectInput: input, connectionRetryHost: undefined });
     },
     async start() {
       if (started) return;
