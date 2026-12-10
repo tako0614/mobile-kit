@@ -3,6 +3,7 @@ import {
   createMobileClientController,
   isFirstTimeMobileHost,
   mobileSessionStorageKey,
+  refreshMobileSession,
   type FetchLike,
   type MobileProductAdapter,
   type MobileSession,
@@ -267,10 +268,22 @@ test("an explicit home 401 recovers an otherwise fresh session exactly once", as
     controller.recoverHomeSession(rejected),
   ]);
   expect(replacements()).toHaveLength(1);
+  const rotatedByProduct = await refreshMobileSession({
+    adapter,
+    nativeBridge: bridge,
+    session: controller.getState().session!,
+    fetch,
+  });
+  expect(replacements()).toHaveLength(2);
+  await controller.recoverHomeSession(rotatedByProduct);
+  expect(replacements()).toHaveLength(3);
+  expect(new URLSearchParams(replacements().at(-1)!.body).get("refresh_token"))
+    .toBe(rotatedByProduct.refreshToken!);
+  expect(controller.getState().session?.accessToken).not.toBe(rotatedByProduct.accessToken);
   expect(controller.getState().session?.accessToken).not.toBe(rejected.accessToken);
   expect(controller.getState().home?.apps[0]?.id).toBe("a-app");
   await controller.recoverHomeSession(rejected);
-  expect(replacements()).toHaveLength(1);
+  expect(replacements()).toHaveLength(3);
 });
 
 test("signing out of an inactive account revokes only it and keeps the active session", async () => {

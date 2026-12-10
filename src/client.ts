@@ -1456,7 +1456,34 @@ export function createMobileClientController<Home = unknown>(
       await refreshHomeForSession(current, sessionLifecycleEpoch);
     },
     async recoverHomeSession(current) {
-      await refreshHomeForSession(current, sessionLifecycleEpoch, true);
+      const epoch = sessionLifecycleEpoch;
+      const active = currentMatchingSession(current, epoch);
+      if (!active) return;
+      if (active === current) {
+        await refreshHomeForSession(active, epoch, true);
+        return;
+      }
+      // A product action can have rotated the active account's credential.
+      // Adopt its latest stored session before using its refresh token.
+      const accountId = state.activeAccountId;
+      if (!accountId) return;
+      const stored = await readMobileAccountSessionWithRetirement({
+        adapter: options.adapter,
+        nativeBridge: options.nativeBridge,
+        accountId,
+      });
+      if (stored.retired) notifyAccountScopesRetired([stored.retired], "session-invalidated");
+      const session = stored.session;
+      if (
+        currentMatchingSession(current, epoch) !== active ||
+        state.activeAccountId !== accountId ||
+        !session ||
+        currentMatchingSession(session, epoch) !== active ||
+        session.accessToken !== current.accessToken ||
+        session.refreshToken !== current.refreshToken
+      ) return;
+      publish({ session });
+      await refreshHomeForSession(session, epoch, true);
     },
     async registerPushNotifications(current = state.session) {
       const registerPush = options.registerPush;
