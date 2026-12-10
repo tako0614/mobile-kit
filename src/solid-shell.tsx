@@ -54,6 +54,7 @@ export interface MobileShellHomeExtraContext<Home> {
   readonly home: Home | undefined;
   readonly session: MobileSession;
   readonly refreshHome: () => Promise<void>;
+  readonly recoverHomeSession: (session: MobileSession) => Promise<void>;
   readonly openHostRoute: (path: string) => Promise<void>;
   readonly openExternalUrl: (url: string) => Promise<void>;
   readonly writeClipboardText?: NativeBridge["writeClipboardText"];
@@ -147,6 +148,8 @@ export interface MobileClientShellProps<Home> {
   readonly renderHomeExtra?: (
     context: MobileShellHomeExtraContext<Home>,
   ) => JSX.Element;
+  /** Keep the home extension mounted as its reactive context changes. */
+  readonly reactiveHomeExtra?: boolean;
   /** A product sign-in for the hosts it claims; see {@link MobileCustomSignIn}. */
   readonly customSignIn?: MobileCustomSignIn;
   /**
@@ -366,6 +369,20 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
         </Show>
       </dl>
     );
+  }
+
+  function renderHomeExtra(current: () => MobileSession) {
+    const context: MobileShellHomeExtraContext<Home> = {
+      get home() { return state().home; },
+      get session() { return current(); },
+      refreshHome: () => controller.refreshHome(current()),
+      recoverHomeSession: (session) => controller.recoverHomeSession(session),
+      openHostRoute: (path) =>
+        openMobileHostRoute(props.openHostRoute, current(), path),
+      openExternalUrl: (url) => props.nativeBridge.openExternalUrl(url),
+      writeClipboardText: props.nativeBridge.writeClipboardText,
+    };
+    return props.renderHomeExtra?.(props.reactiveHomeExtra ? context : { ...context });
   }
 
   const showSetup = () =>
@@ -961,15 +978,7 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                 </For>
               </div>
             </Show>
-            {props.renderHomeExtra?.({
-              home: state().home,
-              session: current(),
-              refreshHome: () => controller.refreshHome(current()),
-              openHostRoute: (path) =>
-                openMobileHostRoute(props.openHostRoute, current(), path),
-              openExternalUrl: (url) => props.nativeBridge.openExternalUrl(url),
-              writeClipboardText: props.nativeBridge.writeClipboardText,
-            })}
+            {renderHomeExtra(current)}
             <dl>
               <div>
                 <dt>Token type</dt>

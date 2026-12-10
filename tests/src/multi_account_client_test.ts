@@ -246,6 +246,33 @@ test("a second instance is added from a connect link, switching changes the home
   controller.stop();
 });
 
+test("an explicit home 401 recovers an otherwise fresh session exactly once", async () => {
+  const bridge = memoryBridge();
+  const { fetch, requests } = instances();
+  const controller = createMobileClientController({
+    adapter,
+    nativeBridge: bridge,
+    fetch,
+    loadHome: (session) => loadApps(fetch, session),
+  });
+  await controller.connectWithInput("a.example");
+  await signInVia(controller, bridge);
+  const rejected = controller.getState().session!;
+  const replacements = () => requests.filter((request) => request.body?.includes("grant_type=refresh_token"));
+  expect(new Date(rejected.expiresAt!).getTime()).toBeGreaterThan(Date.now());
+  await controller.refreshHome();
+  expect(replacements()).toHaveLength(0);
+  await Promise.all([
+    controller.recoverHomeSession(rejected),
+    controller.recoverHomeSession(rejected),
+  ]);
+  expect(replacements()).toHaveLength(1);
+  expect(controller.getState().session?.accessToken).not.toBe(rejected.accessToken);
+  expect(controller.getState().home?.apps[0]?.id).toBe("a-app");
+  await controller.recoverHomeSession(rejected);
+  expect(replacements()).toHaveLength(1);
+});
+
 test("signing out of an inactive account revokes only it and keeps the active session", async () => {
   const bridge = memoryBridge();
   const { fetch, requests } = instances();
