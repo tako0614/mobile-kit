@@ -25,6 +25,7 @@ import {
   isOidcCallbackPayload,
   MobileSessionRefreshError,
   mobileAuthRequestStorageKey,
+  refreshMobileSession,
   revokeMobileHostSession,
   revokeMobileOidcSession,
   signInWithMobilePassword,
@@ -72,6 +73,8 @@ export interface MobileClientState<Home = unknown> {
   readonly addingAccount: boolean;
   readonly status: string;
   readonly discovery?: HostDiscovery;
+  /** A validated URL whose discovery failed without an outstanding handoff. */
+  readonly connectionRetryHost?: string;
   readonly pendingRoute?: MobileRoutePayload;
   readonly session?: MobileSession;
   readonly lockedSession?: MobileSession;
@@ -215,6 +218,8 @@ export interface MobileClientController<Home = unknown> {
   readonly signInWithPassword: (password: string) => Promise<void>;
   readonly unlockSession: () => Promise<void>;
   readonly refreshHome: (session?: MobileSession) => Promise<void>;
+  /** Recover once from a read that rejected this exact active session. */
+  readonly recoverHomeSession: (session: MobileSession) => Promise<void>;
   readonly registerPushNotifications: (
     session?: MobileSession,
   ) => Promise<void>;
@@ -276,10 +281,11 @@ export function createMobileClientController<Home = unknown>(
     failed: MobileSession,
   ) {
     if (expectedEpoch !== sessionLifecycleEpoch) return;
-    invalidateSessionLifecycle();
+    const epoch = invalidateSessionLifecycle();
     await stopPushEventListeners();
-    const { list, retired } = await enqueueSessionStorageOperation(async () => {
+    const outcome = await enqueueSessionStorageOperation(async () => {
       const before = await loadAccountList();
+      if (epoch !== sessionLifecycleEpoch) return undefined;
       const after = await removeMobileAccountSessionFor({
         adapter: options.adapter,
         nativeBridge: options.nativeBridge,
@@ -287,6 +293,10 @@ export function createMobileClientController<Home = unknown>(
       });
       return { list: after, retired: removedAccountRows(before, after) };
     });
+    if (!outcome) return;
+    const { list, retired } = outcome;
+    notifyAccountScopesRetired(retired, "session-invalidated");
+    if (epoch !== sessionLifecycleEpoch) return;
     publish({
       ...accountListState(list),
       session: undefined,
@@ -301,15 +311,16 @@ export function createMobileClientController<Home = unknown>(
       pushLoading: false,
       status: mobileErrorMessage(error, copy.signInFailedStatus),
     });
-    notifyAccountScopesRetired(retired, "session-invalidated");
   }
 
   async function freshenSession(
     next: MobileSession,
     expectedEpoch: number,
+    force = false,
   ): Promise<MobileSession> {
     try {
-      const session = await ensureFreshMobileSession({
+      const refresh = force ? refreshMobileSession : ensureFreshMobileSession;
+      const session = await refresh({
         adapter: options.adapter,
         nativeBridge: options.nativeBridge,
         session: next,
@@ -329,6 +340,7 @@ export function createMobileClientController<Home = unknown>(
         }
         throw error;
       }
+      if (force && !(error instanceof MobileSessionRefreshError && error.rejected)) throw error;
       await clearSessionAfterRefreshFailure(error, expectedEpoch, next);
       throw error;
     }
@@ -752,14 +764,46 @@ export function createMobileClientController<Home = unknown>(
     await openRoutePayload(pendingRoute);
   }
 
-  async function refreshHomeForSession(current: MobileSession, epoch: number) {
+  let homeRefresh: {
+    session: MobileSession;
+    epoch: number;
+    forced: boolean;
+    pending: Promise<void>;
+  } | undefined;
+
+  async function refreshHomeForSession(current: MobileSession, epoch: number, forced = false) {
     if (!options.loadHome || !currentMatchingSession(current, epoch)) return;
+    if (forced && (state.session !== current || !current.refreshToken || !current.oidcIssuer)) return;
+    const existing = homeRefresh;
+    if (existing?.session === current && existing.epoch === epoch) {
+      await existing.pending;
+      if (!forced || existing.forced || epoch !== sessionLifecycleEpoch || state.session !== current) return;
+    }
+    if (homeRefresh && homeRefresh.epoch === epoch && homeRefresh.session === current) {
+      await homeRefresh.pending;
+      return;
+    }
+    const pending = loadHomeForSession(current, epoch, forced, options.loadHome);
+    homeRefresh = { session: current, epoch, forced, pending };
+    try {
+      await pending;
+    } finally {
+      if (homeRefresh?.pending === pending) homeRefresh = undefined;
+    }
+  }
+
+  async function loadHomeForSession(
+    current: MobileSession,
+    epoch: number,
+    forced: boolean,
+    loadHome: NonNullable<CreateMobileClientControllerOptions<Home>["loadHome"]>,
+  ) {
     publish({ homeLoading: true, homeStatus: copy.homeLoadingStatus });
     try {
-      const session = await freshenSession(current, epoch);
+      const session = await freshenSession(current, epoch, forced);
       if (!currentMatchingSession(current, epoch)) return;
       if (session !== current) publish({ session });
-      const home = await options.loadHome(session);
+      const home = await loadHome(session);
       if (!currentMatchingSession(session, epoch)) return;
       publish({
         home,
@@ -923,8 +967,10 @@ export function createMobileClientController<Home = unknown>(
       status: copy.checkingStatus,
       connectPayload: undefined,
       discovery: undefined,
+      connectionRetryHost: undefined,
       ...(preservePendingRoute ? {} : { pendingRoute: undefined }),
     });
+    let retryHost: string | undefined;
     try {
       const payload = parseMobileConnectInput(input);
       const acceptedProducts = options.adapter.acceptAnyConnectProduct
@@ -951,6 +997,9 @@ export function createMobileClientController<Home = unknown>(
         // is nothing to sign in to or switch, so no "another host" prompt.
         publish({ status: copy.alreadyConnectedStatus });
         return "already-connected";
+      }
+      if (!preservePendingRoute && !payload.setupTicket) {
+        retryHost = payload.hostUrl;
       }
       const discovery = await discoverHost({
         hostUrl: payload.hostUrl,
@@ -984,6 +1033,7 @@ export function createMobileClientController<Home = unknown>(
       }
       publish({
         connectPayload: undefined,
+        connectionRetryHost: retryHost,
         status: mobileErrorMessage(error, "Host connection failed."),
       });
       return "failed";
@@ -1083,7 +1133,7 @@ export function createMobileClientController<Home = unknown>(
       };
     },
     setConnectInput(input) {
-      publish({ connectInput: input });
+      publish({ connectInput: input, connectionRetryHost: undefined });
     },
     async start() {
       if (started) return;
@@ -1404,6 +1454,36 @@ export function createMobileClientController<Home = unknown>(
     async refreshHome(current = state.session) {
       if (!current || !options.loadHome) return;
       await refreshHomeForSession(current, sessionLifecycleEpoch);
+    },
+    async recoverHomeSession(current) {
+      const epoch = sessionLifecycleEpoch;
+      const active = currentMatchingSession(current, epoch);
+      if (!active) return;
+      if (active === current) {
+        await refreshHomeForSession(active, epoch, true);
+        return;
+      }
+      // A product action can have rotated the active account's credential.
+      // Adopt its latest stored session before using its refresh token.
+      const accountId = state.activeAccountId;
+      if (!accountId) return;
+      const stored = await readMobileAccountSessionWithRetirement({
+        adapter: options.adapter,
+        nativeBridge: options.nativeBridge,
+        accountId,
+      });
+      if (stored.retired) notifyAccountScopesRetired([stored.retired], "session-invalidated");
+      const session = stored.session;
+      if (
+        currentMatchingSession(current, epoch) !== active ||
+        state.activeAccountId !== accountId ||
+        !session ||
+        currentMatchingSession(session, epoch) !== active ||
+        session.accessToken !== current.accessToken ||
+        session.refreshToken !== current.refreshToken
+      ) return;
+      publish({ session });
+      await refreshHomeForSession(session, epoch, true);
     },
     async registerPushNotifications(current = state.session) {
       const registerPush = options.registerPush;

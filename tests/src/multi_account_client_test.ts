@@ -3,6 +3,7 @@ import {
   createMobileClientController,
   isFirstTimeMobileHost,
   mobileSessionStorageKey,
+  refreshMobileSession,
   type FetchLike,
   type MobileProductAdapter,
   type MobileSession,
@@ -244,6 +245,45 @@ test("a second instance is added from a connect link, switching changes the home
 
   assertNoCrossInstanceTokens(requests);
   controller.stop();
+});
+
+test("an explicit home 401 recovers an otherwise fresh session exactly once", async () => {
+  const bridge = memoryBridge();
+  const { fetch, requests } = instances();
+  const controller = createMobileClientController({
+    adapter,
+    nativeBridge: bridge,
+    fetch,
+    loadHome: (session) => loadApps(fetch, session),
+  });
+  await controller.connectWithInput("a.example");
+  await signInVia(controller, bridge);
+  const rejected = controller.getState().session!;
+  const replacements = () => requests.filter((request) => request.body?.includes("grant_type=refresh_token"));
+  expect(new Date(rejected.expiresAt!).getTime()).toBeGreaterThan(Date.now());
+  await controller.refreshHome();
+  expect(replacements()).toHaveLength(0);
+  await Promise.all([
+    controller.recoverHomeSession(rejected),
+    controller.recoverHomeSession(rejected),
+  ]);
+  expect(replacements()).toHaveLength(1);
+  const rotatedByProduct = await refreshMobileSession({
+    adapter,
+    nativeBridge: bridge,
+    session: controller.getState().session!,
+    fetch,
+  });
+  expect(replacements()).toHaveLength(2);
+  await controller.recoverHomeSession(rotatedByProduct);
+  expect(replacements()).toHaveLength(3);
+  expect(new URLSearchParams(replacements().at(-1)!.body).get("refresh_token"))
+    .toBe(rotatedByProduct.refreshToken!);
+  expect(controller.getState().session?.accessToken).not.toBe(rotatedByProduct.accessToken);
+  expect(controller.getState().session?.accessToken).not.toBe(rejected.accessToken);
+  expect(controller.getState().home?.apps[0]?.id).toBe("a-app");
+  await controller.recoverHomeSession(rejected);
+  expect(replacements()).toHaveLength(3);
 });
 
 test("signing out of an inactive account revokes only it and keeps the active session", async () => {
