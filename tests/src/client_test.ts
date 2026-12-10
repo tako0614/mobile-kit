@@ -832,6 +832,112 @@ test("mobile client controller opens the product direct deployment flow", async 
   expect(bridge.opened).toEqual(["https://deploy.example/?source=takos"]);
 });
 
+test("openHostCenter uses openSystemUrl, emits source.path + handoff_nonce, and verifies one-time roundtrip without auto-login", async () => {
+  const systemOpened: string[] = [];
+  const baseBridge = memoryBridge();
+  const bridge: NativeBridge = {
+    ...baseBridge,
+    async openSystemUrl(url) {
+      systemOpened.push(url);
+    },
+  };
+  let nowMs = 1_700_000_000_000;
+  const controller = createMobileClientController({
+    adapter,
+    nativeBridge: bridge,
+    fetch: fixtureFetch(),
+    now: () => nowMs,
+  });
+
+  await controller.selectAction("host");
+
+  // System URL opener is preferred over in-app browser so Universal/App Links fire.
+  expect(baseBridge.opened).toEqual([]);
+  expect(systemOpened).toHaveLength(1);
+  const installUrl = new URL(systemOpened[0]!);
+  expect(installUrl.origin).toBe("https://operator.example");
+  expect(installUrl.pathname).toBe("/install");
+  expect(installUrl.searchParams.get("git")).toBe(
+    "https://github.com/acme/takos.git",
+  );
+  expect(installUrl.searchParams.get("path")).toBe("deploy/opentofu");
+  expect(installUrl.searchParams.get("product")).toBe("takos");
+  expect(installUrl.searchParams.get("return_uri")).toBe("takos://connect");
+  const nonce = installUrl.searchParams.get("handoff_nonce");
+  expect(nonce).toMatch(/^[A-Za-z0-9._-]{16,128}$/);
+
+  // Wrong nonce does not verify and does NOT destroy the legitimate pending nonce.
+  await controller.handleLaunchPayload(
+    "takos://connect?host_url=https%3A%2F%2Fhost.example&product=takos&handoff_nonce=wrong_nonce_0123456789",
+  );
+  expect(controller.getState().roundtripVerified).toBe(false);
+  expect(controller.getState().session).toBeUndefined();
+
+  // Matching nonce verifies once (even across a fresh controller using the same bridge storage).
+  const coldRestarted = createMobileClientController({
+    adapter,
+    nativeBridge: bridge,
+    fetch: fixtureFetch(),
+    now: () => nowMs + 5 * 60 * 1000,
+  });
+  await coldRestarted.handleLaunchPayload(
+    `takos://connect?host_url=https%3A%2F%2Fhost.example&product=takos&handoff_nonce=${nonce}`,
+  );
+  expect(coldRestarted.getState().roundtripVerified).toBe(true);
+  expect(coldRestarted.getState().discovery?.hostUrl).toBe(
+    "https://host.example",
+  );
+  expect(coldRestarted.getState().status).toBe(
+    "Takosumi から接続先を受け取りました。",
+  );
+  // Security invariant: never silent auto-login — explicit OIDC sign-in stays required.
+  expect(coldRestarted.getState().session).toBeUndefined();
+
+  // Replaying the exact same nonce a second time is rejected (one-time consumption).
+  await coldRestarted.handleLaunchPayload(
+    `takos://connect?host_url=https%3A%2F%2Fhost.example&product=takos&handoff_nonce=${nonce}`,
+  );
+  expect(coldRestarted.getState().roundtripVerified).toBe(false);
+
+  // Expired nonce (>30 minutes) is not verified.
+  await controller.openHostCenter();
+  const secondNonce = new URL(systemOpened[1]!).searchParams.get(
+    "handoff_nonce",
+  );
+  nowMs += 31 * 60 * 1000;
+  await controller.handleLaunchPayload(
+    `takos://connect?host_url=https%3A%2F%2Fhost.example&product=takos&handoff_nonce=${secondNonce}`,
+  );
+  expect(controller.getState().roundtripVerified).toBe(false);
+});
+
+test("openHostCenter supports self-hosted HTTPS Takosumi origin override and rejects http://", async () => {
+  const systemOpened: string[] = [];
+  const baseBridge = memoryBridge();
+  const bridge: NativeBridge = {
+    ...baseBridge,
+    async openSystemUrl(url) {
+      systemOpened.push(url);
+    },
+  };
+  const controller = createMobileClientController({
+    adapter,
+    nativeBridge: bridge,
+  });
+
+  controller.setHostCenterOriginOverride("https://my-takosumi.example/new");
+  await controller.openHostCenter();
+  expect(systemOpened).toHaveLength(1);
+  const parsed = new URL(systemOpened[0]!);
+  expect(parsed.origin).toBe("https://my-takosumi.example");
+  expect(parsed.pathname).toBe("/install");
+  expect(parsed.searchParams.get("path")).toBe("deploy/opentofu");
+
+  await expect(
+    controller.openHostCenter({ hostCenterOrigin: "http://insecure.example" }),
+  ).rejects.toThrow("must use https");
+});
+
 test("mobile client controller keeps Host Center setup handoff state", async () => {
   const bridge = memoryBridge();
   const controller = createMobileClientController({

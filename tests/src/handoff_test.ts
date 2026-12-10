@@ -51,6 +51,46 @@ test("parseMobileConnectInput accepts Host Center return payloads without a Tako
   });
 });
 
+test("parseMobileConnectInput extracts validated handoff_nonce and ignores malformed ones", () => {
+  const nonce = "nonce_0123456789ABCDEF";
+  expect(
+    parseMobileConnectInput(
+      `yurucommu://connect?host_url=https%3A%2F%2Fy.example&product=yurucommu&handoff_nonce=${nonce}`,
+    ),
+  ).toEqual({
+    hostUrl: "https://y.example",
+    product: "yurucommu",
+    setupTicket: undefined,
+    handoffNonce: nonce,
+  });
+  expect(
+    parseMobileConnectInput(
+      "yurucommu://connect?host_url=https%3A%2F%2Fy.example&product=yurucommu&handoff_nonce=bad!",
+    ),
+  ).toEqual({
+    hostUrl: "https://y.example",
+    product: "yurucommu",
+    setupTicket: undefined,
+  });
+  // Duplicated or mixed handoff_nonce parameters are dropped to undefined.
+  for (const duplicated of [
+    `yurucommu://connect?host_url=https%3A%2F%2Fy.example&product=yurucommu&handoff_nonce=${nonce}&handoff_nonce=nonce_FEDCBA9876543210`,
+    `yurucommu://connect?host_url=https%3A%2F%2Fy.example&product=yurucommu&handoff_nonce=${nonce}&handoffNonce=${nonce}`,
+    JSON.stringify({
+      host_url: "https://y.example",
+      product: "yurucommu",
+      handoff_nonce: nonce,
+      handoffNonce: nonce,
+    }),
+  ]) {
+    expect(parseMobileConnectInput(duplicated), duplicated).toEqual({
+      hostUrl: "https://y.example",
+      product: "yurucommu",
+      setupTicket: undefined,
+    });
+  }
+});
+
 test("parseMobileRouteInput accepts mobile open URLs", () => {
   expect(
     parseMobileRouteInput(

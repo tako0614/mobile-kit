@@ -4,7 +4,11 @@ import type {
   MobileProductKind,
   MobileSession,
 } from "./types.ts";
-import { createTakosumiAppHandoffUrl } from "./contract/app-handoff.ts";
+import {
+  createTakosumiAppHandoffUrl,
+  requireTakosumiAppHandoffNonce,
+  TAKOSUMI_APP_HANDOFF_PUBLIC_PATH,
+} from "./contract/app-handoff.ts";
 import { requireMobileProductKey } from "./product-key.ts";
 
 export function normalizeHostUrl(input: string): string {
@@ -103,17 +107,67 @@ export async function openMobileHostRoute(
   await handoff({ session, path: routePath, url });
 }
 
+/**
+ * Normalizes a custom Takosumi origin override to `https://<origin>/install`.
+ * Strictly HTTPS-only (rejects `http:`, non-web schemes, credentials, and
+ * control bytes) so self-hosted Takosumi instances work safely without locking
+ * clients to a single default deployment.
+ */
+export function normalizeHostCenterInstallUrl(input: string): string {
+  const raw = input.trim();
+  if (!raw) throw new Error("Host Center origin is required.");
+  if (/[\u0000-\u001f\u007f]/u.test(raw)) {
+    throw new Error("Host Center origin must not contain control characters.");
+  }
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/iu.test(raw);
+  const looksLikeHostPort = /^[^/?#:@]+:\d+(?:[/?#]|$)/u.test(raw);
+  const withScheme = hasScheme && !looksLikeHostPort ? raw : `https://${raw}`;
+  let url: URL;
+  try {
+    url = new URL(withScheme);
+  } catch {
+    throw new Error("Host Center origin must be a valid HTTPS URL.");
+  }
+  if (url.protocol !== "https:") {
+    throw new Error("Host Center origin must use https.");
+  }
+  if (url.username || url.password) {
+    throw new Error("Host Center origin must not include credentials.");
+  }
+  if (!url.hostname) {
+    throw new Error("Host Center origin must include a host.");
+  }
+  return `${url.origin}${TAKOSUMI_APP_HANDOFF_PUBLIC_PATH}`;
+}
+
+/**
+ * Generates a 32-character URL-safe random `handoff_nonce` matching
+ * `^[A-Za-z0-9._-]{16,128}$` (192 bits of entropy).
+ */
+export function createHandoffNonce(cryptoSource: Crypto = crypto): string {
+  const bytes = new Uint8Array(24);
+  cryptoSource.getRandomValues(bytes);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
 export function createTakosumiHostCenterUrl(input: {
   readonly hostCenterUrl: string;
   readonly product: MobileHostableProductKind;
   readonly source: MobileHostCenterSource;
   readonly returnUri: string;
+  readonly handoffNonce?: string;
 }): string {
   return createTakosumiAppHandoffUrl({
     baseUrl: input.hostCenterUrl,
     ...input.source,
     product: requireMobileProductKey(input.product, "Host Center product"),
     returnUri: input.returnUri,
+    handoffNonce: input.handoffNonce,
   });
 }
 
@@ -122,11 +176,18 @@ export function createMobileConnectUrl(input: {
   readonly hostUrl: string;
   readonly product: MobileProductKind;
   readonly setupTicket?: string;
+  readonly handoffNonce?: string;
 }): string {
   const url = new URL(`${input.scheme}://connect`);
   url.searchParams.set("host_url", normalizeHostUrl(input.hostUrl));
   url.searchParams.set("product", input.product);
   if (input.setupTicket)
     url.searchParams.set("setup_ticket", input.setupTicket);
+  if (input.handoffNonce) {
+    url.searchParams.set(
+      "handoff_nonce",
+      requireTakosumiAppHandoffNonce(input.handoffNonce),
+    );
+  }
   return url.toString();
 }

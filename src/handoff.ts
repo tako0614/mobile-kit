@@ -5,6 +5,7 @@ import type {
   MobileRoutePayload,
 } from "./types.ts";
 import { isMobileProductKind } from "./contract/mobile.ts";
+import { parseTakosumiAppHandoffNonce } from "./contract/app-handoff.ts";
 import { requireMobileProductKey } from "./product-key.ts";
 import { normalizeHostUrl } from "./url.ts";
 import { assertSafeMobileRoutePath } from "./route-safety.ts";
@@ -21,6 +22,9 @@ export function parseMobileConnectInput(input: string): MobileConnectPayload {
 
   if (raw.startsWith("{")) {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const hasDuplicateJsonNonce =
+      Object.prototype.hasOwnProperty.call(parsed, "handoff_nonce") &&
+      Object.prototype.hasOwnProperty.call(parsed, "handoffNonce");
     return normalizePayload({
       hostUrl: String(parsed.host_url ?? parsed.hostUrl ?? ""),
       product: parseMobileProductKind(parsed.product),
@@ -30,6 +34,11 @@ export function parseMobileConnectInput(input: string): MobileConnectPayload {
           : typeof parsed.setupTicket === "string"
             ? parsed.setupTicket
             : undefined,
+      handoffNonce: hasDuplicateJsonNonce
+        ? undefined
+        : parseTakosumiAppHandoffNonce(
+            parsed.handoff_nonce ?? parsed.handoffNonce,
+          ),
     });
   }
 
@@ -41,6 +50,10 @@ export function parseMobileConnectInput(input: string): MobileConnectPayload {
     url.searchParams.get("host_url") ?? url.searchParams.get("hostUrl");
 
   if (hostUrlParam) {
+    const handoffNonceParams = [
+      ...url.searchParams.getAll("handoff_nonce"),
+      ...url.searchParams.getAll("handoffNonce"),
+    ];
     return normalizePayload({
       hostUrl: hostUrlParam,
       product: parseMobileProductKind(url.searchParams.get("product")),
@@ -48,6 +61,10 @@ export function parseMobileConnectInput(input: string): MobileConnectPayload {
         url.searchParams.get("setup_ticket") ??
         url.searchParams.get("setupTicket") ??
         undefined,
+      handoffNonce:
+        handoffNonceParams.length === 1
+          ? parseTakosumiAppHandoffNonce(handoffNonceParams[0])
+          : undefined,
     });
   }
 
@@ -118,11 +135,13 @@ function normalizePayload(payload: {
   readonly hostUrl: string;
   readonly product?: MobileProductKind;
   readonly setupTicket?: string;
+  readonly handoffNonce?: string;
 }): MobileConnectPayload {
   return {
     hostUrl: normalizeHostUrl(payload.hostUrl),
     product: payload.product,
     setupTicket: payload.setupTicket,
+    ...(payload.handoffNonce ? { handoffNonce: payload.handoffNonce } : {}),
   };
 }
 
