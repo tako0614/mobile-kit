@@ -8,13 +8,58 @@ import {
   createTakosumiAppHandoffUrl,
   requireTakosumiAppHandoffNonce,
   TAKOSUMI_APP_HANDOFF_PUBLIC_PATH,
+  TAKOSUMI_APP_INSTALL_SCHEME_MAX_LENGTH,
 } from "./contract/app-handoff.ts";
 import { requireMobileProductKey } from "./product-key.ts";
 
+const DISALLOWED_HOST_INPUT_SCHEMES = new Set([
+  "javascript",
+  "data",
+  "vbscript",
+  "blob",
+  "file",
+  "about",
+  "filesystem",
+  "view-source",
+  "mailto",
+  "tel",
+  "sms",
+  "intent",
+  "content",
+  "ftp",
+  "ws",
+  "wss",
+]);
+
+function hasAsciiControlChars(value: string): boolean {
+  return /[\u0000-\u001f\u007f]/u.test(value);
+}
+
+function leadingSchemePrefix(raw: string): string | undefined {
+  const match = /^([a-z][a-z0-9+.-]*):/iu.exec(raw);
+  return match?.[1]?.toLowerCase();
+}
+
+export function constantTimeStringEqual(left: string, right: string): boolean {
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let i = 0; i < left.length; i += 1) {
+    diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export function normalizeHostUrl(input: string): string {
+  if (hasAsciiControlChars(input)) {
+    throw new Error("Host URL must not contain control characters.");
+  }
   const raw = input.trim();
   if (!raw) throw new Error("Host URL is required.");
 
+  const scheme = leadingSchemePrefix(raw);
+  if (scheme && DISALLOWED_HOST_INPUT_SCHEMES.has(scheme)) {
+    throw new Error("Host URL must use http or https.");
+  }
   const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)
     ? raw
     : `https://${raw}`;
@@ -25,7 +70,19 @@ export function normalizeHostUrl(input: string): string {
   return url.origin;
 }
 
+export function isLoopbackHostUrl(input: string): boolean {
+  try {
+    const url = requireSecureWebUrl(input.trim(), "Host URL");
+    return isLoopbackHostname(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function requireSecureWebUrl(input: string, label: string): URL {
+  if (hasAsciiControlChars(input)) {
+    throw new Error(`${label} must not contain control characters.`);
+  }
   let url: URL;
   try {
     url = new URL(input);
@@ -34,6 +91,9 @@ export function requireSecureWebUrl(input: string, label: string): URL {
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new Error(`${label} must use http or https.`);
+  }
+  if (!url.hostname) {
+    throw new Error(`${label} must include a host.`);
   }
   if (url.username || url.password) {
     throw new Error(`${label} must not include credentials.`);
@@ -114,10 +174,14 @@ export async function openMobileHostRoute(
  * clients to a single default deployment.
  */
 export function normalizeHostCenterInstallUrl(input: string): string {
+  if (hasAsciiControlChars(input)) {
+    throw new Error("Host Center origin must not contain control characters.");
+  }
   const raw = input.trim();
   if (!raw) throw new Error("Host Center origin is required.");
-  if (/[\u0000-\u001f\u007f]/u.test(raw)) {
-    throw new Error("Host Center origin must not contain control characters.");
+  const scheme = leadingSchemePrefix(raw);
+  if (scheme && DISALLOWED_HOST_INPUT_SCHEMES.has(scheme)) {
+    throw new Error("Host Center origin must use https.");
   }
   const hasScheme = /^[a-z][a-z0-9+.-]*:/iu.test(raw);
   const looksLikeHostPort = /^[^/?#:@]+:\d+(?:[/?#]|$)/u.test(raw);
@@ -181,13 +245,21 @@ export function createMobileConnectUrl(input: {
   const url = new URL(`${input.scheme}://connect`);
   url.searchParams.set("host_url", normalizeHostUrl(input.hostUrl));
   url.searchParams.set("product", input.product);
-  if (input.setupTicket)
+  if (input.setupTicket) {
+    if (hasAsciiControlChars(input.setupTicket)) {
+      throw new Error("Mobile connect setup_ticket must not contain control characters.");
+    }
     url.searchParams.set("setup_ticket", input.setupTicket);
+  }
   if (input.handoffNonce) {
     url.searchParams.set(
       "handoff_nonce",
       requireTakosumiAppHandoffNonce(input.handoffNonce),
     );
   }
-  return url.toString();
+  const serialized = url.toString();
+  if (serialized.length > TAKOSUMI_APP_INSTALL_SCHEME_MAX_LENGTH) {
+    throw new Error("Mobile connect URL is too long.");
+  }
+  return serialized;
 }

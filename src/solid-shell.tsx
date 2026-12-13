@@ -208,6 +208,9 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
   const [customHostCenterError, setCustomHostCenterError] = createSignal<
     string | undefined
   >();
+  const [hostCenterError, setHostCenterError] = createSignal<
+    string | undefined
+  >();
   const [setupMode, setSetupMode] = createSignal<"choices" | "manual">(
     "choices",
   );
@@ -257,11 +260,24 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
   ) {
     if (actionId === "host") {
       setCustomHostCenterError(undefined);
-      await controller.openHostCenter({ hostCenterOrigin: "" });
+      setHostCenterError(undefined);
+      try {
+        await controller.openHostCenter({ hostCenterOrigin: "" });
+      } catch (error) {
+        setHostCenterError(
+          mobileErrorMessage(error, "Takosumi を開けませんでした。"),
+        );
+      }
       return;
     }
-    const result = await controller.selectAction(actionId);
-    if (result.focusInput) inputRef?.focus();
+    try {
+      const result = await controller.selectAction(actionId);
+      if (result.focusInput) inputRef?.focus();
+    } catch (error) {
+      setHostCenterError(
+        mobileErrorMessage(error, "操作を完了できませんでした。"),
+      );
+    }
   }
 
   async function openCustomHostCenter() {
@@ -584,6 +600,13 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                 <span class="setup-choice-arrow">›</span>
               </button>
               </section>
+              <Show when={hostCenterError()}>
+                {(message) => (
+                  <p class="status host-center-custom-error" role="alert">
+                    {message()}
+                  </p>
+                )}
+              </Show>
               <Show when={hostCenterAction()}>
                 <details class="host-center-custom">
                   <summary>
@@ -772,24 +795,35 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
       </Show>
 
       <Show
-        when={showSetup() && setupMode() === "choices" && props.copy.connectRetryLabel
-          ? state().connectionRetryHost
-          : undefined}
+        when={
+          showSetup() &&
+          setupMode() === "choices" &&
+          !startupRetry.failed() &&
+          !state().discovery &&
+          (state().connectionRetryHost || state().connectionError)
+        }
       >
-        {(host) => (
-          <section class="result-panel">
-            <p class="status" role="status">
-              {props.copy.connectRetryStatus ?? "接続できませんでした。"}
-            </p>
-            <button
-              type="button"
-              class="secondary"
-              onClick={() => void connectKnownHost(host())}
-            >
-              {props.copy.connectRetryLabel}
-            </button>
-          </section>
-        )}
+        <section class="result-panel">
+          <p
+            class="status"
+            role={state().connectionRetryHost ? "status" : "alert"}
+          >
+            {state().connectionRetryHost
+              ? (props.copy.connectRetryStatus ?? "接続できませんでした。")
+              : state().connectionError}
+          </p>
+          <Show when={state().connectionRetryHost}>
+            {(host) => (
+              <button
+                type="button"
+                class="secondary"
+                onClick={() => void connectKnownHost(host())}
+              >
+                {props.copy.connectRetryLabel ?? "再試行"}
+              </button>
+            )}
+          </Show>
+        </section>
       </Show>
 
       <Show when={showSetup() ? state().discovery : undefined}>

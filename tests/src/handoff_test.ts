@@ -1,7 +1,11 @@
 import { expect, test } from "bun:test";
 import {
+  classifyMobileError,
   parseMobileConnectInput,
+  parseMobileConnectInputWithOptions,
   parseMobileRouteInput,
+  parseTakosumiConnectCallback,
+  verifyTakosumiHandoffNonce,
 } from "../../src/index.ts";
 
 test("parseMobileConnectInput accepts plain host URLs", () => {
@@ -366,4 +370,277 @@ test("an invite-code product still refuses code under an OAuth fragment route", 
   expect(
     parseMobileRouteInput("yurucommu://open?path=%2Fjoin%3Fcode%3Dx%23%2Fwelcome", adapter)?.path,
   ).toBe("/join?code=x#/welcome");
+});
+
+test("parseMobileConnectInput fails closed on parameter pollution, unsafe schemes, malformed products, and wrong schemes", () => {
+  for (const polluted of [
+    "yurucommu://connect?host_url=https%3A%2F%2Fevil.example&host_url=https%3A%2F%2Fgood.example",
+    "yurucommu://connect?host_url=https%3A%2F%2Fevil.example&hostUrl=https%3A%2F%2Fgood.example",
+    "yurucommu://connect?host_url=https%3A%2F%2Fa.example&product=yurucommu&product=takos",
+    "yurucommu://connect?host_url=https%3A%2F%2Fa.example&setup_ticket=t1&setupTicket=t2",
+    JSON.stringify({
+      host_url: "https://evil.example",
+      hostUrl: "https://good.example",
+    }),
+    JSON.stringify({
+      host_url: "https://a.example",
+      setup_ticket: "t1",
+      setupTicket: "t2",
+    }),
+  ]) {
+    expect(() => parseMobileConnectInput(polluted), polluted).toThrow("duplicate");
+  }
+
+  for (const malformedProduct of [
+    "yurucommu://connect?host_url=https%3A%2F%2Fa.example&product=BAD!PRODUCT",
+    JSON.stringify({ host_url: "https://a.example", product: "../evil" }),
+  ]) {
+    expect(() => parseMobileConnectInput(malformedProduct), malformedProduct).toThrow(
+      "product is invalid",
+    );
+  }
+
+  for (const unsafeScheme of [
+    "javascript://x/?host_url=https%3A%2F%2Fa.example",
+    "javascript:1234?host_url=https%3A%2F%2Fa.example",
+    "intent://connect?host_url=https%3A%2F%2Fa.example",
+    "file://localhost/?host_url=https%3A%2F%2Fa.example",
+  ]) {
+    expect(() => parseMobileConnectInput(unsafeScheme), unsafeScheme).toThrow(
+      "scheme is not allowed",
+    );
+  }
+
+  expect(() =>
+    parseMobileConnectInput(
+      "yurucommu://connect?host_url=https%3A%2F%2Fa.example#frag",
+    ),
+  ).toThrow("fragment");
+  expect(() =>
+    parseMobileConnectInput(
+      "yurucommu://user:pass@connect?host_url=https%3A%2F%2Fa.example",
+    ),
+  ).toThrow("credentials");
+  expect(() =>
+    parseMobileConnectInputWithOptions(
+      "takos://connect?host_url=https%3A%2F%2Fa.example",
+      { expectedScheme: "yurucommu" },
+    ),
+  ).toThrow("scheme does not match");
+  expect(() =>
+    parseMobileConnectInputWithOptions(
+      "yurucommu://evil?host_url=https%3A%2F%2Fa.example",
+      { expectedScheme: "yurucommu" },
+    ),
+  ).toThrow("Unsupported mobile connect link");
+  expect(() =>
+    parseMobileConnectInputWithOptions("yurucommu://unknown", {
+      expectedScheme: "yurucommu",
+    }),
+  ).toThrow("Unsupported mobile connect link");
+});
+
+test("parseMobileConnectInput stays unary for Array.map, accepts pretty-printed JSON, and throws non-retryable Error on invalid URLs", () => {
+  expect(["host.example", "https://a.example/path"].map(parseMobileConnectInput)).toEqual([
+    { hostUrl: "https://host.example", product: undefined, setupTicket: undefined },
+    { hostUrl: "https://a.example", product: undefined, setupTicket: undefined },
+  ]);
+
+  expect(
+    parseMobileConnectInput(
+      JSON.stringify(
+        {
+          host_url: "https://takos.example/workspace",
+          product: "takos",
+          setup_ticket: "ticket-1",
+        },
+        null,
+        2,
+      ),
+    ),
+  ).toEqual({
+    hostUrl: "https://takos.example",
+    product: "takos",
+    setupTicket: "ticket-1",
+  });
+
+  expect(
+    parseMobileRouteInput(
+      JSON.stringify(
+        {
+          host_url: "https://takos.example/workspace",
+          product: "takos",
+          path: "/chat",
+        },
+        null,
+        2,
+      ),
+      { mobileScheme: "takos", product: "takos" },
+    ),
+  ).toEqual({
+    hostUrl: "https://takos.example",
+    product: "takos",
+    path: "/chat",
+  });
+
+  expect(() =>
+    parseMobileConnectInput(
+      JSON.stringify({ host_url: "https://takos.example\n", product: "takos" }),
+    ),
+  ).toThrow("control characters");
+  expect(() =>
+    parseMobileRouteInput(
+      JSON.stringify({ host_url: "https://takos.example", path: "/chat\n" }),
+      { mobileScheme: "takos", product: "takos" },
+    ),
+  ).toThrow("control characters");
+
+  let caught: unknown;
+  try {
+    parseMobileConnectInput("not a valid url");
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(Error);
+  expect(caught instanceof TypeError).toBe(false);
+  expect(classifyMobileError(caught)).toEqual({
+    kind: "invalid-input",
+    retryable: false,
+    reauthRequired: false,
+  });
+});
+
+test("parseTakosumiConnectCallback verifies scheme, origin allowlist, product, HTTPS host, and one-time nonce", () => {
+  const adapter = {
+    mobileScheme: "yurume",
+    product: "yurume",
+    acceptedConnectProducts: ["yurume", "yurucommu", "yurumeet"],
+  };
+  const nonce = "nonce_0123456789ABCDEF";
+  const now = 1_700_000_000_000;
+
+  const verified = parseTakosumiConnectCallback({
+    callbackUrl: `yurume://connect?host_url=${encodeURIComponent("https://meet.example/talk")}&product=yurumeet&run_id=run_42&capsule_id=cap_7&setup_ticket=tk_1&handoff_nonce=${nonce}`,
+    adapter,
+    expectedNonce: nonce,
+    nonceExpiresAt: now + 60_000,
+    now,
+    requireVerifiedNonce: true,
+  });
+  expect(verified).toEqual({
+    payload: {
+      hostUrl: "https://meet.example",
+      product: "yurumeet",
+      setupTicket: "tk_1",
+      handoffNonce: nonce,
+    },
+    runId: "run_42",
+    capsuleId: "cap_7",
+    nonceStatus: "verified",
+    roundtripVerified: true,
+  });
+
+  // Explicit HTTPS Universal Link origin allowlist works only for that origin and `/connect`.
+  const universal = parseTakosumiConnectCallback({
+    callbackUrl: `https://open.yurumeet.example/connect?host_url=${encodeURIComponent("https://meet.example")}&product=yurumeet&handoff_nonce=${nonce}`,
+    adapter,
+    allowedCallbackOrigins: ["https://open.yurumeet.example"],
+    expectedNonce: nonce,
+    nonceExpiresAt: now + 60_000,
+    now,
+  });
+  expect(universal.roundtripVerified).toBe(true);
+  expect(universal.payload.hostUrl).toBe("https://meet.example");
+
+  // Unsolicited connect link without nonce stays distinguished from verified roundtrip.
+  const unsolicited = parseTakosumiConnectCallback({
+    callbackUrl: `yurume://connect?host_url=${encodeURIComponent("https://meet.example")}`,
+    adapter,
+    expectedNonce: nonce,
+    nonceExpiresAt: now + 60_000,
+    now,
+  });
+  expect(unsolicited.nonceStatus).toBe("missing");
+  expect(unsolicited.roundtripVerified).toBe(false);
+
+  // Expired and mismatched nonces fail when requireVerifiedNonce is enabled.
+  expect(
+    verifyTakosumiHandoffNonce({
+      receivedNonce: nonce,
+      expectedNonce: nonce,
+      expiresAt: now - 1,
+      now,
+    }),
+  ).toBe("expired");
+  expect(() =>
+    parseTakosumiConnectCallback({
+      callbackUrl: `yurume://connect?host_url=${encodeURIComponent("https://meet.example")}&handoff_nonce=${nonce}`,
+      adapter,
+      expectedNonce: nonce,
+      nonceExpiresAt: now - 1,
+      now,
+      requireVerifiedNonce: true,
+    }),
+  ).toThrow("handoff_nonce expired");
+  expect(() =>
+    parseTakosumiConnectCallback({
+      callbackUrl: `yurume://connect?host_url=${encodeURIComponent("https://meet.example")}&handoff_nonce=other_0123456789ABCDEF`,
+      adapter,
+      expectedNonce: nonce,
+      nonceExpiresAt: now + 60_000,
+      now,
+      requireVerifiedNonce: true,
+    }),
+  ).toThrow("handoff_nonce mismatch");
+
+  // Loopback HTTP host_url is refused by default, allowed only when explicitly opted in.
+  expect(() =>
+    parseTakosumiConnectCallback({
+      callbackUrl: `yurume://connect?host_url=${encodeURIComponent("http://127.0.0.1:8787")}`,
+      adapter,
+    }),
+  ).toThrow("host_url must use https");
+  expect(
+    parseTakosumiConnectCallback({
+      callbackUrl: `yurume://connect?host_url=${encodeURIComponent("http://127.0.0.1:8787")}`,
+      adapter,
+      allowLoopbackHost: true,
+    }).payload.hostUrl,
+  ).toBe("http://127.0.0.1:8787");
+
+  // Spoofed schemes, unallowlisted origins, duplicate params, and cross-product links are rejected.
+  for (const rejected of [
+    `takos://connect?host_url=${encodeURIComponent("https://meet.example")}`,
+    `yurume://open?host_url=${encodeURIComponent("https://meet.example")}`,
+    `https://attacker.example/connect?host_url=${encodeURIComponent("https://meet.example")}`,
+    `https://open.yurumeet.example/other?host_url=${encodeURIComponent("https://meet.example")}`,
+    `http://open.yurumeet.example/connect?host_url=${encodeURIComponent("https://meet.example")}`,
+    `yurume://connect?host_url=${encodeURIComponent("https://meet.example")}&product=takos`,
+    `yurume://connect?host_url=${encodeURIComponent("https://meet.example")}&host_url=${encodeURIComponent("https://evil.example")}`,
+    `yurume://connect?host_url=${encodeURIComponent("https://meet.example")}&handoff_nonce=short`,
+    `yurume://connect?host_url=${encodeURIComponent("https://meet.example")}#fragment`,
+    "yurume://connect?product=yurumeet",
+  ]) {
+    expect(
+      () =>
+        parseTakosumiConnectCallback({
+          callbackUrl: rejected,
+          adapter,
+          allowedCallbackOrigins: ["https://open.yurumeet.example"],
+        }),
+      rejected,
+    ).toThrow();
+  }
+});
+
+test("parseMobileRouteInput rejects duplicate parameters and malformed product keys", () => {
+  const adapter = { mobileScheme: "yurucommu", product: "yurucommu" };
+  for (const bad of [
+    "yurucommu://open?path=%2F&url=https%3A%2F%2Fy.example%2F",
+    "yurucommu://open?path=%2F&host_url=https%3A%2F%2Fa.example&hostUrl=https%3A%2F%2Fb.example",
+    "yurucommu://open?path=%2F&product=yurucommu&product=takos",
+    "yurucommu://open?path=%2F&product=BAD!",
+  ]) {
+    expect(() => parseMobileRouteInput(bad, adapter), bad).toThrow();
+  }
 });

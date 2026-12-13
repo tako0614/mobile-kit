@@ -137,7 +137,16 @@ export function appendTakosumiAppHandoff(
 export function createTakosumiAppHandoffUrl(
   input: CreateTakosumiAppHandoffUrlInput,
 ): string {
-  const url = new URL(input.baseUrl);
+  if (typeof input.baseUrl !== "string" || hasUnsafeBytes(input.baseUrl)) {
+    throw new Error("App handoff baseUrl is invalid.");
+  }
+  const url = new URL(input.baseUrl.trim());
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopbackHost(url.hostname))) {
+    throw new Error("App handoff baseUrl must use https.");
+  }
+  if (!url.hostname || url.username || url.password || url.hash) {
+    throw new Error("App handoff baseUrl is invalid.");
+  }
   for (const key of [
     "source",
     "git",
@@ -201,7 +210,11 @@ export function createTakosumiAppHandoffUrl(
   if (sourcePath) url.searchParams.set("sourcePath", sourcePath);
   if (path) url.searchParams.set("path", path);
   if (name) url.searchParams.set("name", name);
-  return url.toString();
+  const serialized = url.toString();
+  if (serialized.length > TAKOSUMI_APP_INSTALL_SCHEME_MAX_LENGTH) {
+    throw new Error("App handoff URL is too long.");
+  }
+  return serialized;
 }
 
 export function createTakosumiAppConnectHref(
@@ -217,15 +230,34 @@ export function createTakosumiAppConnectHref(
     if (!handoffNonce) return undefined;
   }
 
+  let runId: string | undefined;
+  if (input.runId !== undefined) {
+    runId = parseBoundedControlFreeToken(input.runId, 256);
+    if (!runId) return undefined;
+  }
+  let capsuleId: string | undefined;
+  if (input.capsuleId !== undefined) {
+    capsuleId = parseBoundedControlFreeToken(input.capsuleId, 256);
+    if (!capsuleId) return undefined;
+  }
+  let setupTicket: string | undefined;
+  if (input.setupTicket !== undefined) {
+    setupTicket = parseBoundedControlFreeToken(input.setupTicket, 512);
+    if (!setupTicket) return undefined;
+  }
+
   const url = new URL(returnUri);
   url.searchParams.set("host_url", hostUrl);
   url.searchParams.set("product", product);
-  if (input.runId) url.searchParams.set("run_id", input.runId);
-  if (input.capsuleId) url.searchParams.set("capsule_id", input.capsuleId);
-  if (input.setupTicket)
-    url.searchParams.set("setup_ticket", input.setupTicket);
+  if (runId) url.searchParams.set("run_id", runId);
+  if (capsuleId) url.searchParams.set("capsule_id", capsuleId);
+  if (setupTicket) url.searchParams.set("setup_ticket", setupTicket);
   if (handoffNonce) url.searchParams.set("handoff_nonce", handoffNonce);
-  return url.toString();
+  const serialized = url.toString();
+  if (serialized.length > TAKOSUMI_APP_INSTALL_SCHEME_MAX_LENGTH) {
+    return undefined;
+  }
+  return serialized;
 }
 
 export function createTakosumiAppInstallScheme(
@@ -274,7 +306,11 @@ export function createTakosumiAppInstallScheme(
   if (sourcePath) url.searchParams.set("sourcePath", sourcePath);
   if (path) url.searchParams.set("path", path);
   if (name) url.searchParams.set("name", name);
-  return url.toString();
+  const serialized = url.toString();
+  if (serialized.length > TAKOSUMI_APP_INSTALL_SCHEME_MAX_LENGTH) {
+    throw new Error("Install scheme URL is too long.");
+  }
+  return serialized;
 }
 
 export function parseTakosumiAppInstallScheme(
@@ -436,9 +472,9 @@ const UNSAFE_LINK_PROTOCOLS = new Set([
  * Site-relative paths stay allowed so ordinary in-app links pass unchanged.
  */
 export function isSafeLinkHref(value: unknown): boolean {
-  if (typeof value !== "string") return false;
+  if (typeof value !== "string" || hasUnsafeBytes(value)) return false;
   const raw = value.trim();
-  if (!raw || hasUnsafeBytes(raw)) return false;
+  if (!raw) return false;
   if (raw.startsWith("/") && !raw.startsWith("//")) return true;
   try {
     return !UNSAFE_LINK_PROTOCOLS.has(new URL(raw).protocol.toLowerCase());
@@ -449,9 +485,32 @@ export function isSafeLinkHref(value: unknown): boolean {
   }
 }
 
+const UNSAFE_RETURN_URI_PROTOCOLS = new Set([
+  ...UNSAFE_LINK_PROTOCOLS,
+  "intent:",
+  "content:",
+  "mailto:",
+  "tel:",
+  "sms:",
+  "facetime:",
+  "itms:",
+  "itms-apps:",
+  "itms-services:",
+  "market:",
+  "app-settings:",
+  "prefs:",
+  "shortcuts:",
+  "ftp:",
+  "ws:",
+  "wss:",
+  "takosumi:",
+  "web+takosumi:",
+]);
+
 export function parseTakosumiAppReturnUri(value: unknown): string | undefined {
+  if (typeof value !== "string" || hasUnsafeBytes(value)) return undefined;
   const raw = parseBoundedString(value, 2048);
-  if (!raw || hasUnsafeBytes(raw)) return undefined;
+  if (!raw) return undefined;
   let url: URL;
   try {
     url = new URL(raw);
@@ -459,7 +518,7 @@ export function parseTakosumiAppReturnUri(value: unknown): string | undefined {
     return undefined;
   }
   if (!/^[a-z][a-z0-9+.-]*:$/.test(url.protocol)) return undefined;
-  if (UNSAFE_LINK_PROTOCOLS.has(url.protocol)) return undefined;
+  if (UNSAFE_RETURN_URI_PROTOCOLS.has(url.protocol)) return undefined;
   if (url.username || url.password || url.search || url.hash) {
     return undefined;
   }
@@ -479,12 +538,11 @@ export function requireTakosumiAppReturnUri(value: string): string {
 export function normalizeTakosumiAppHandoffHostUrl(
   value: string,
 ): string | undefined {
-  if (hasUnsafeBytes(value)) return undefined;
+  if (typeof value !== "string" || hasUnsafeBytes(value)) return undefined;
   try {
     const url = new URL(value.trim());
     if (url.protocol !== "https:") return undefined;
-    url.username = "";
-    url.password = "";
+    if (!url.hostname || url.username || url.password) return undefined;
     url.pathname = "/";
     url.search = "";
     url.hash = "";
@@ -638,6 +696,25 @@ function isCanonicalRepositoryDirectoryPath(value: unknown): value is string {
     .some((segment) => !segment || segment === "." || segment === "..");
 }
 
+function parseBoundedControlFreeToken(
+  value: unknown,
+  maxLength: number,
+): string | undefined {
+  const parsed = parseBoundedString(value, maxLength);
+  if (!parsed || parsed !== value || hasUnsafeBytes(parsed)) return undefined;
+  return parsed;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/\.$/, "");
+  return (
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized === "[::1]" ||
+    /^127(?:\.\d{1,3}){3}$/.test(normalized)
+  );
+}
+
 function hasUnsafeBytes(value: string): boolean {
-  return /[\r\n\0]/u.test(value);
+  return /[\u0000-\u001f\u007f]/u.test(value);
 }

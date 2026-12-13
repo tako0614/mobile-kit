@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import {
+  beginMobileOidcSignIn,
   createMobileClientController,
+  discoverHost,
   mobileKnownHostsStorageKey,
   mobileSessionStorageKey,
   type FetchLike,
@@ -936,6 +938,314 @@ test("openHostCenter supports self-hosted HTTPS Takosumi origin override and rej
   await expect(
     controller.openHostCenter({ hostCenterOrigin: "http://insecure.example" }),
   ).rejects.toThrow("must use https");
+});
+
+test("handleLaunchPayload refuses spoofed schemes/actions, keeps connectInput clean, and preserves roundtrip nonce across transient discovery retry", async () => {
+  const systemOpened: string[] = [];
+  let online = false;
+  const fixture = fixtureFetch();
+  const baseBridge = memoryBridge();
+  const bridge: NativeBridge = {
+    ...baseBridge,
+    async openSystemUrl(url) {
+      systemOpened.push(url);
+    },
+  };
+  const controller = createMobileClientController({
+    adapter,
+    nativeBridge: bridge,
+    fetch: (input, init) =>
+      online
+        ? fixture(input, init)
+        : Promise.resolve(new Response(null, { status: 503 })),
+  });
+
+  await controller.openHostCenter();
+  const nonce = new URL(systemOpened[0]!).searchParams.get("handoff_nonce")!;
+
+  // Foreign scheme or non-connect action is rejected before discovery or input pollution.
+  await controller.handleLaunchPayload(
+    `yurucommu://connect?host_url=https%3A%2F%2Fevil.example&handoff_nonce=${nonce}`,
+  );
+  expect(controller.getState().discovery).toBeUndefined();
+  expect(controller.getState().connectInput).toBe("");
+  expect(controller.getState().status).toContain("scheme does not match");
+
+  await controller.handleLaunchPayload(
+    "takos://evil?host_url=https%3A%2F%2Fevil.example",
+  );
+  expect(controller.getState().discovery).toBeUndefined();
+  expect(controller.getState().status).toContain("Unsupported mobile connect link");
+
+  // Connect link carrying a stray `error=` param is NOT misrouted into OIDC completion.
+  online = false;
+  await controller.handleLaunchPayload(
+    `takos://connect?host_url=https%3A%2F%2Fhost.example&product=takos&handoff_nonce=${nonce}&error=spoofed`,
+  );
+  expect(controller.getState().connectInput).toBe("https://host.example");
+  expect(controller.getState().connectionRetryHost).toBe("https://host.example");
+  expect(controller.getState().roundtripVerified).toBe(false);
+
+  // Retrying after the newly deployed host finishes starting still verifies the roundtrip nonce once.
+  online = true;
+  await controller.connectKnownHost(controller.getState().connectionRetryHost!);
+  expect(controller.getState().discovery?.hostUrl).toBe("https://host.example");
+  expect(controller.getState().roundtripVerified).toBe(true);
+  expect(controller.getState().session).toBeUndefined();
+});
+
+test("failing openHostCenter does not clear a newer concurrent handoff nonce", async () => {
+  const firstOpen = deferred<void>();
+  const systemOpened: string[] = [];
+  let call = 0;
+  const baseBridge = memoryBridge();
+  const bridge: NativeBridge = {
+    ...baseBridge,
+    async openSystemUrl(url) {
+      systemOpened.push(url);
+      call += 1;
+      if (call === 1) await firstOpen.promise;
+    },
+  };
+  const controller = createMobileClientController({
+    adapter,
+    nativeBridge: bridge,
+    fetch: fixtureFetch(),
+  });
+
+  const pendingFirst = controller.openHostCenter();
+  await controller.openHostCenter();
+  const secondNonce = new URL(systemOpened[1]!).searchParams.get("handoff_nonce")!;
+  firstOpen.reject(new Error("opener cancelled"));
+  await expect(pendingFirst).rejects.toThrow("opener cancelled");
+
+  await controller.handleLaunchPayload(
+    `takos://connect?host_url=https%3A%2F%2Fhost.example&product=takos&handoff_nonce=${secondNonce}`,
+  );
+  expect(controller.getState().roundtripVerified).toBe(true);
+});
+
+test("permanent discovery failure does not arm connectionRetryHost and cancelAddAccount clears retry state", async () => {
+  const baseBridge = memoryBridge();
+  let failSecondHostWith503 = true;
+  const fixture = fixtureFetch();
+  const controller = createMobileClientController({
+    adapter: {
+      ...adapter,
+      requiredHostCapabilities: ["client.takos.v1"],
+    },
+    nativeBridge: baseBridge,
+    fetch: (input, init) => {
+      const url = String(input);
+      if (url.startsWith("https://missing-cap.example")) {
+        return fixture(input, init);
+      }
+      if (url.startsWith("https://second.example") && failSecondHostWith503) {
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      if (url.endsWith("/.well-known/takos")) {
+        return Promise.resolve(
+          json({
+            product: "takos",
+            issuer: new URL(url).origin,
+            oidcClientId: "takos-mobile-host-example",
+            capabilities: ["client.takos.v1"],
+          }),
+        );
+      }
+      return fixture(input, init);
+    },
+  });
+
+  // Missing required capability is permanent, so it must NOT set connectionRetryHost.
+  await controller.connectWithInput("https://missing-cap.example");
+  expect(controller.getState().status).toContain("missing required capabilities");
+  expect(controller.getState().connectionRetryHost).toBeUndefined();
+
+  // Sign in on the first host, enter addAccount, hit a transient 503, then cancelAddAccount.
+  await controller.connectWithInput("https://first.example");
+  await controller.startSignIn();
+  const state = new URL(baseBridge.opened.at(-1) ?? "").searchParams.get("state");
+  await controller.completeSignIn(`takos://oauth/callback?code=c1&state=${state}`);
+  expect(controller.getState().session?.hostUrl).toBe("https://first.example");
+
+  controller.addAccount();
+  await controller.connectWithInput("https://second.example");
+  expect(controller.getState().connectionRetryHost).toBe("https://second.example");
+
+  controller.cancelAddAccount();
+  expect(controller.getState().connectionRetryHost).toBeUndefined();
+  controller.addAccount();
+  expect(controller.getState().connectionRetryHost).toBeUndefined();
+  failSecondHostWith503 = false;
+});
+
+test("selectAction('qr') catches scanner rejection cleanly and focuses manual input", async () => {
+  const baseBridge = memoryBridge();
+  const bridge: NativeBridge = {
+    ...baseBridge,
+    capabilities: { ...baseBridge.capabilities, qrScanner: true },
+    async scanConnectionPayload() {
+      throw new Error("Camera permission denied");
+    },
+  };
+  const controller = createMobileClientController({
+    adapter,
+    nativeBridge: bridge,
+    fetch: fixtureFetch(),
+  });
+
+  const result = await controller.selectAction("qr");
+  expect(result).toEqual({ focusInput: true });
+  expect(controller.getState().status).toBe("Camera permission denied");
+});
+
+test("native string transport failures, ticketed 503 retries, custom OIDC redirect paths, late QR cancel, and mid-flight input edits behave cleanly", async () => {
+  // 1. Native string transport error from Tauri HTTP plugin remains retryable (M1).
+  const nativeTransportController = createMobileClientController({
+    adapter,
+    nativeBridge: memoryBridge(),
+    fetch: async () => {
+      throw "error sending request for url (https://host.example/.well-known/takos)";
+    },
+  });
+  await nativeTransportController.handleLaunchPayload(
+    "takos://connect?host_url=https%3A%2F%2Fhost.example&product=takos",
+  );
+  expect(nativeTransportController.getState().connectionRetryHost).toBe(
+    "https://host.example",
+  );
+  expect(nativeTransportController.getState().connectionError).toBe(
+    "Host connection failed.",
+  );
+
+  // 2. Ticketed roundtrip callback preserves setupTicket & roundtripVerified across 503 retry (M2).
+  const systemOpened: string[] = [];
+  const roundtripBridge: NativeBridge = {
+    ...memoryBridge(),
+    async openSystemUrl(url) {
+      systemOpened.push(url);
+    },
+  };
+  let online = false;
+  const fixture = fixtureFetch();
+  const ticketController = createMobileClientController({
+    adapter,
+    nativeBridge: roundtripBridge,
+    fetch: (input, init) =>
+      online
+        ? fixture(input, init)
+        : Promise.resolve(new Response(null, { status: 503 })),
+  });
+  await ticketController.openHostCenter();
+  const nonce = new URL(systemOpened[0]!).searchParams.get("handoff_nonce")!;
+  await ticketController.handleLaunchPayload(
+    `takos://connect?host_url=https%3A%2F%2Fhost.example&product=takos&setup_ticket=ticket-1&handoff_nonce=${nonce}`,
+  );
+  expect(ticketController.getState().connectionRetryHost).toBe("https://host.example");
+  expect(ticketController.getState().connectInput).toBe("https://host.example");
+  online = true;
+  await ticketController.connect();
+  expect(ticketController.getState().discovery?.hostUrl).toBe("https://host.example");
+  expect(ticketController.getState().connectPayload?.setupTicket).toBe("ticket-1");
+  expect(ticketController.getState().roundtripVerified).toBe(true);
+  expect(ticketController.getState().connectionError).toBeUndefined();
+
+  // 3. Permanent HTTP 400 suppresses retry but exposes connectionError for choices screen (M4).
+  const badRequestController = createMobileClientController({
+    adapter,
+    nativeBridge: memoryBridge(),
+    fetch: async () => new Response(null, { status: 400 }),
+  });
+  await badRequestController.handleLaunchPayload(
+    "takos://connect?host_url=https%3A%2F%2Fhost.example&product=takos",
+  );
+  expect(badRequestController.getState().connectionRetryHost).toBeUndefined();
+  expect(badRequestController.getState().connectionError).toContain("400");
+
+  // 4. Configured OIDC redirectPath works through handleLaunchPayload (M3).
+  const customRedirectBridge = memoryBridge();
+  const discovery = await discoverHost({
+    hostUrl: "https://host.example",
+    expectedProduct: "takos",
+    fetch: fixture,
+  });
+  const { request } = await beginMobileOidcSignIn({
+    adapter,
+    nativeBridge: customRedirectBridge,
+    discovery,
+    redirectPath: "oauth/return",
+    fetch: fixture,
+  });
+  const redirectController = createMobileClientController({
+    adapter,
+    nativeBridge: customRedirectBridge,
+    fetch: fixture,
+  });
+  await redirectController.handleLaunchPayload(
+    `${request.redirectUri}?code=code-1&state=${request.state}`,
+  );
+  expect(redirectController.getState().session?.hostUrl).toBe("https://host.example");
+
+  // 5. Late QR resolve or reject after cancelAddAccount is ignored (M5).
+  const scanResolve = deferred<string | undefined>();
+  const scanBridge: NativeBridge = {
+    ...memoryBridge(),
+    capabilities: { ...memoryBridge().capabilities, qrScanner: true },
+    scanConnectionPayload: () => scanResolve.promise,
+  };
+  let secondHostLookups = 0;
+  const qrController = createMobileClientController({
+    adapter,
+    nativeBridge: scanBridge,
+    fetch: (input, init) => {
+      if (String(input).startsWith("https://second.example")) {
+        secondHostLookups += 1;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return fixture(input, init);
+    },
+  });
+  qrController.addAccount();
+  const pendingScan = qrController.selectAction("qr");
+  qrController.cancelAddAccount();
+  scanResolve.resolve("https://second.example");
+  await pendingScan;
+  expect(secondHostLookups).toBe(0);
+  expect(qrController.getState().connectionRetryHost).toBeUndefined();
+
+  const scanReject = deferred<string | undefined>();
+  const qrRejectController = createMobileClientController({
+    adapter,
+    nativeBridge: {
+      ...memoryBridge(),
+      capabilities: { ...memoryBridge().capabilities, qrScanner: true },
+      scanConnectionPayload: () => scanReject.promise,
+    },
+    fetch: fixture,
+  });
+  qrRejectController.addAccount();
+  const pendingReject = qrRejectController.selectAction("qr");
+  qrRejectController.cancelAddAccount();
+  const statusAfterCancel = qrRejectController.getState().status;
+  scanReject.reject(new Error("late camera failure"));
+  await pendingReject;
+  expect(qrRejectController.getState().status).toBe(statusAfterCancel);
+
+  // 6. Editing connectInput mid-flight aborts pending discovery so stale retry never returns (L2).
+  const pendingDiscovery = deferred<Response>();
+  const editController = createMobileClientController({
+    adapter,
+    nativeBridge: memoryBridge(),
+    fetch: () => pendingDiscovery.promise,
+  });
+  editController.setConnectInput("https://first.example");
+  const inFlight = editController.connect();
+  editController.setConnectInput("https://other.example");
+  pendingDiscovery.resolve(new Response(null, { status: 503 }));
+  await inFlight;
+  expect(editController.getState().connectInput).toBe("https://other.example");
+  expect(editController.getState().connectionRetryHost).toBeUndefined();
 });
 
 test("mobile client controller keeps Host Center setup handoff state", async () => {

@@ -65,12 +65,41 @@ UI.
 
 - Normalize host URLs and app handoff payloads. Remote HTTP hosts are rejected;
   HTTP is limited to loopback development while normal hosts require HTTPS.
+  ASCII control characters and unsafe non-web schemes (`javascript:`, `data:`,
+  `intent:`, `file:`, etc.) are rejected before URL parsing.
+- **Takosumi App Install Roundtrip**: build safe `/install` launch URLs via
+  `createHostCenterHref` / `controller.openHostCenter` with product source
+  coordinates (`git`, optional `path`), `<scheme>://connect` `return_uri`, and a
+  192-bit single-use `handoff_nonce` (30-minute TTL). Launch uses
+  `NativeBridge.openSystemUrl` (OS handler without an in-app browser sheet) so
+  iOS Universal Links and Android App Links route to an installed Takosumi app
+  and fall back cleanly to the system browser when absent. Supports an opt-in
+  self-hosted Takosumi HTTPS origin override (`normalizeHostCenterInstallUrl`).
+- **Strict callback & deep-link validation**:
+  - `parseMobileConnectInput(input)` stays unary (safe for `Array.map`) and
+    parses plain host URLs, custom-scheme connect links, and JSON QR payloads
+    while rejecting parameter pollution (duplicate `host_url`, `product`,
+    `setup_ticket`, `handoff_nonce`), unsafe schemes, credentials, fragments,
+    and malformed product keys.
+  - `parseMobileConnectInputWithOptions(input, { expectedScheme })` adds
+    app-scheme and `connect`-action enforcement for incoming launch payloads.
+  - `parseTakosumiConnectCallback` enforces strict Takosumi return callbacks
+    (`<mobileScheme>://connect` or explicitly allowlisted HTTPS Universal Link
+    origins), product allowlist, HTTPS host origin (loopback opt-in only), and
+    constant-time one-time `handoff_nonce` verification
+    (`verifyTakosumiHandoffNonce`), never auto-signing in.
+  - `parseTakosumiInstallHandoffUrl` enforces the strict 9-parameter whitelist
+    for `/install` and `takosumi://install`, and all install/connect URL
+    builders enforce the 4,096-character serialized length ceiling.
+- **Error classification & retry recovery**: `classifyMobileError` and
+  `isRetryableMobileError` separate aborted, auth-expired, transient
+  network/5xx, capability-mismatch, and invalid-input errors. Transient
+  discovery failures during a roundtrip retain the pending host and
+  `handoff_nonce` so explicit retry recovers cleanly without losing verification.
 - Parse product mobile route payloads such as `notesapp://open?path=/notes` and
   `chatapp://open?url=https://host.example/rooms` so native deep
   links and push taps can open same-origin host routes through the current
   mobile session.
-- Build Takosumi App Handoff / Host Center links from product-local source
-  coordinates plus a return URI. A product key alone is never an install target.
 - Preserve App Handoff setup payloads through discovery state.
 - Discover hosts through `/.well-known/<product>` and, for Takosumi-shaped
   hosts, `/.well-known/takosumi` (read once when it is the product document).
@@ -80,7 +109,14 @@ UI.
   against it (falling back to `apiBasePath` on the host).
 - Build OIDC authorization URLs and token exchanges with PKCE material. The
   issuer must be advertised explicitly; discovery validates issuer equality,
-  required endpoints, and HTTPS endpoint transport.
+  required endpoints, and HTTPS endpoint transport. OIDC callback parsing
+  rejects fragments, control characters, duplicate query parameters
+  (`code`/`state`/`iss`/`error`), and verifies `state` in constant time.
+  `isOidcCallbackPayload` stays unary and ignores `connect`/`open`/`route`
+  custom-scheme links; `isOidcCallbackPayloadForAdapter` enforces the adapter's
+  scheme and redirect path (default `oauth/callback`), and
+  `matchesPendingMobileAuthRedirect` matches any stored pending sign-in
+  request's configured `redirectUri`.
 - Store pending sign-in requests and mobile sessions through the native bridge
   store. Pending sign-in requests expire after ten minutes.
 - Keep one session per (host origin, account): each session has its own
