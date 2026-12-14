@@ -148,7 +148,7 @@ test("native push apply script patches generated iOS and Android projects", () =
     expect(
       read(appDir, "src-tauri/gen/android/app/build.gradle.kts"),
     ).toContain(
-      'implementation(platform("com.google.firebase:firebase-bom:34.15.0"))',
+      'implementation(platform("com.google.firebase:firebase-bom:34.19.0"))',
     );
     expect(
       read(appDir, "src-tauri/gen/android/app/build.gradle.kts"),
@@ -373,6 +373,20 @@ function seedGeneratedNativeProject(appDir: string) {
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<plist version="1.0">',
       "<dict>",
+      "</dict>",
+      "</plist>",
+      "",
+    ].join("\n"),
+  );
+  write(
+    appDir,
+    "src-tauri/gen/apple/App_iOS/Info.plist",
+    [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<plist version="1.0">',
+      "<dict>",
+      "\t<key>CFBundleName</key>",
+      "\t<string>App</string>",
       "</dict>",
       "</plist>",
       "",

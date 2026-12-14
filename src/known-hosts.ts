@@ -150,7 +150,7 @@ function normalizeKnownHost(
   adapter: MobileProductAdapter,
   now?: () => Date,
 ): MobileKnownHost {
-  const product = value.product ?? adapter.product;
+  const product = extractKnownHostProduct(value, adapter.product);
   if (product !== adapter.product) {
     throw new Error("Known host product mismatch.");
   }
@@ -164,6 +164,29 @@ function normalizeKnownHost(
     lastSeenAt: lastSeenAt ?? (now?.() ?? new Date()).toISOString(),
     label,
   };
+}
+
+function extractKnownHostProduct(
+  value: HostDiscovery | MobileSession | Partial<MobileKnownHost>,
+  fallback: MobileProductAdapter["product"],
+): string {
+  if (typeof value.product === "string") return value.product;
+  if (value.product && typeof value.product === "object") {
+    const discovery = value as HostDiscovery;
+    return (
+      discovery.detectedProduct ??
+      discovery.product?.product ??
+      discovery.expectedProduct ??
+      fallback
+    );
+  }
+  if ("detectedProduct" in value && typeof value.detectedProduct === "string") {
+    return value.detectedProduct;
+  }
+  if ("expectedProduct" in value && typeof value.expectedProduct === "string") {
+    return value.expectedProduct;
+  }
+  return fallback;
 }
 
 function getOptionalString(

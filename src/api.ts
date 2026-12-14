@@ -83,6 +83,8 @@ export function resolveMobileApiUrl(
   return hostEndpoint(session.hostUrl, `${base}${path}`);
 }
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
 export function createMobileApiClient(input: {
   readonly session: MobileSession;
   readonly fetch?: FetchLike;
@@ -99,17 +101,30 @@ export function createMobileApiClient(input: {
     path: string,
     init: RequestInit = {},
   ): Promise<unknown> => {
-    const response = await fetcher(
-      requestUrl(path),
-      {
-        ...init,
-        headers: {
-          accept: "application/json",
-          authorization: `${input.session.tokenType} ${input.session.accessToken}`,
-          ...init.headers,
-        },
-      },
-    );
+    const headers = new Headers(init.headers);
+    if (!headers.has("accept")) headers.set("accept", "application/json");
+    if (!headers.has("authorization")) {
+      headers.set(
+        "authorization",
+        `${input.session.tokenType} ${input.session.accessToken}`,
+      );
+    }
+    const effectiveRedirect = init.redirect ?? "error";
+    const requestInit: RequestInit & { maxRedirections?: number } = {
+      ...init,
+      headers,
+      redirect: effectiveRedirect,
+    };
+    if (effectiveRedirect === "error" || effectiveRedirect === "manual") {
+      requestInit.maxRedirections = 0;
+    }
+    const response = await fetcher(requestUrl(path), requestInit);
+    if (
+      effectiveRedirect === "error" &&
+      REDIRECT_STATUSES.has(response.status)
+    ) {
+      throw new TypeError("Unexpected redirect response.");
+    }
     if (!response.ok) {
       throw new MobileApiError(
         response.status,

@@ -54,6 +54,7 @@ export interface BeginMobileOidcSignInInput {
   readonly nativeBridge: NativeBridge;
   readonly redirectPath?: string;
   readonly scope?: string;
+  readonly shouldPersist?: () => boolean;
   readonly fetch?: FetchLike;
   readonly crypto?: Crypto;
   readonly now?: () => Date;
@@ -178,11 +179,15 @@ export async function beginMobileOidcSignIn(
     createdAt: (input.now?.() ?? new Date()).toISOString(),
   };
 
-  await writeCredential(
-    input.nativeBridge,
-    mobileAuthRequestStorageKey(input.adapter),
-    stringify(request),
-  );
+  await withAuthRequestLock(input.nativeBridge, async () => {
+    if (!input.shouldPersist || input.shouldPersist()) {
+      await writeCredential(
+        input.nativeBridge,
+        mobileAuthRequestStorageKey(input.adapter),
+        stringify(request),
+      );
+    }
+  });
 
   return {
     request,
@@ -195,6 +200,44 @@ export async function beginMobileOidcSignIn(
       scope: input.scope,
     }),
   };
+}
+
+const authRequestLocks = new WeakMap<NativeBridge, Promise<unknown>>();
+
+async function withAuthRequestLock<T>(
+  nativeBridge: NativeBridge,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = authRequestLocks.get(nativeBridge) ?? Promise.resolve();
+  const next = previous.then(operation, operation);
+  authRequestLocks.set(
+    nativeBridge,
+    next.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return await next;
+}
+
+export async function clearMobileAuthRequestIfStateMatches(
+  adapter: MobileProductAdapter,
+  nativeBridge: NativeBridge,
+  expectedState: string,
+): Promise<boolean> {
+  return await withAuthRequestLock(nativeBridge, async () => {
+    const key = mobileAuthRequestStorageKey(adapter);
+    const { raw } = await readCredential(nativeBridge, key);
+    if (!raw) return false;
+    try {
+      const parsed = JSON.parse(raw) as { state?: unknown };
+      if (parsed?.state !== expectedState) return false;
+    } catch {
+      return false;
+    }
+    await deleteCredentialFromStores(nativeBridge, key);
+    return true;
+  });
 }
 
 export async function completeMobileOidcSignIn(
@@ -260,9 +303,10 @@ export async function completeMobileOidcSignIn(
   if (input.persistSession !== false) {
     await storeMobileSession(input.adapter, input.nativeBridge, session);
   }
-  await deleteCredentialFromStores(
+  await clearMobileAuthRequestIfStateMatches(
+    input.adapter,
     input.nativeBridge,
-    mobileAuthRequestStorageKey(input.adapter),
+    request.state,
   );
   return session;
 }
@@ -279,6 +323,10 @@ export async function signInWithMobilePassword(
     product: input.adapter.product,
     oidcIssuer: input.discovery.oidcIssuer,
     oidcClientId: input.discovery.oidcClientId,
+    apiBaseUrl: sameOriginApiBaseUrl(
+      input.discovery.apiBaseUrl,
+      input.discovery.hostUrl,
+    ),
     productEndpoints: normalizeProductEndpoints(
       input.discovery.product?.endpoints,
     ),
@@ -444,10 +492,22 @@ export async function refreshMobileSession(
     throw new Error("Mobile session has no OIDC issuer.");
   }
   const oidcClientId = requireSessionMobileClientId(input.session);
-  const metadata = await fetchOidcMetadata({
-    issuer: input.session.oidcIssuer,
-    fetch: input.fetch,
-  });
+  let metadata;
+  try {
+    metadata = await fetchOidcMetadata({
+      issuer: input.session.oidcIssuer,
+      fetch: input.fetch,
+    });
+  } catch (error) {
+    const statusMatch = /^OIDC discovery failed:\s*(\d{3})$/u.exec(
+      error instanceof Error ? error.message : "",
+    );
+    if (statusMatch) {
+      // A metadata outage is never an authorization-server grant refusal.
+      throw new MobileSessionRefreshError(Number(statusMatch[1]), false);
+    }
+    throw error;
+  }
   if (!metadata.token_endpoint) {
     throw new Error("OIDC issuer does not advertise a token endpoint.");
   }
@@ -466,9 +526,16 @@ export async function refreshMobileSession(
     }),
   });
   if (!response.ok) {
-    // Only an authorization-server refusal ends the session; a transient
-    // failure (5xx, rate limit) keeps it for a later retry.
-    const rejected = response.status === 400 || response.status === 401;
+    // Only an explicit authorization-server grant refusal (OAuth 2.0 §5.2
+    // `invalid_grant`, or `invalid_token` on 401) permanently retires the
+    // saved session. Client/configuration errors (`invalid_client`,
+    // `unauthorized_client`, `invalid_request`), non-JSON proxy errors, and
+    // transient 5xx/429 failures keep the session for a later retry.
+    const oauthError = await readOAuthTokenErrorCode(response);
+    const rejected =
+      (response.status === 400 || response.status === 401) &&
+      (oauthError === "invalid_grant" ||
+        (response.status === 401 && oauthError === "invalid_token"));
     if (rejected && input.persistSession !== false) {
       await removeMobileAccountSessionFor({
         adapter: input.adapter,
@@ -548,6 +615,11 @@ export function isOidcCallbackPayload(payload: string): boolean {
       ) {
         return false;
       }
+    } else if (
+      (url.pathname === "/connect" || url.pathname === "/connect/") &&
+      (url.searchParams.has("host_url") || url.searchParams.has("hostUrl"))
+    ) {
+      return false;
     }
     return url.searchParams.has("code") || url.searchParams.has("error");
   } catch {
@@ -563,16 +635,17 @@ export function isOidcCallbackPayloadForAdapter(
   if (!isOidcCallbackPayload(payload)) return false;
   try {
     const url = new URL(payload);
+    const normalizedPath = redirectPath.replace(/^\/+/, "") || "oauth/callback";
     if (url.protocol !== "https:" && url.protocol !== "http:") {
-      const normalizedPath = redirectPath.replace(/^\/+/, "") || "oauth/callback";
       const expected = new URL(
         `${adapter.mobileScheme.toLowerCase()}://${normalizedPath}`,
       );
-      if (!sameOidcRedirectTarget(url, expected)) {
-        return false;
-      }
+      return sameOidcRedirectTarget(url, expected);
     }
-    return true;
+    if (url.username || url.password) return false;
+    const trimmedPath = url.pathname.replace(/\/+$/u, "");
+    const expectedPath = `/${normalizedPath.replace(/\/+$/u, "")}`;
+    return trimmedPath === expectedPath;
   } catch {
     return false;
   }
@@ -693,9 +766,9 @@ function createMobileSessionFromRefresh(input: {
   };
 }
 
-function mobileSessionNeedsRefresh(
+export function mobileSessionNeedsRefresh(
   session: MobileSession,
-  now: (() => Date) | undefined,
+  now?: () => Date,
   expiresSkewMs = 60_000,
 ): boolean {
   if (!session.expiresAt) return false;
@@ -709,39 +782,41 @@ async function loadMobileAuthRequest(
   nativeBridge: NativeBridge,
   now: (() => Date) | undefined,
 ): Promise<MobileAuthRequest | undefined> {
-  const key = mobileAuthRequestStorageKey(adapter);
-  const { raw } = await readCredential(nativeBridge, key);
-  if (!raw) return undefined;
-  const parsed = JSON.parse(raw) as Partial<MobileAuthRequest>;
-  if (
-    typeof parsed.hostUrl !== "string" ||
-    parsed.product !== adapter.product ||
-    typeof parsed.oidcIssuer !== "string" ||
-    typeof parsed.oidcClientId !== "string" ||
-    (parsed.apiBaseUrl !== undefined && typeof parsed.apiBaseUrl !== "string") ||
-    !isOptionalProductEndpoints(parsed.productEndpoints) ||
-    typeof parsed.redirectUri !== "string" ||
-    typeof parsed.state !== "string" ||
-    typeof parsed.codeVerifier !== "string" ||
-    typeof parsed.createdAt !== "string"
-  ) {
-    throw new Error("Stored mobile sign-in request is invalid.");
-  }
-  const createdAtMs = Date.parse(parsed.createdAt);
-  if (!Number.isFinite(createdAtMs)) {
-    throw new Error("Stored mobile sign-in request is invalid.");
-  }
-  if (
-    (now?.() ?? new Date()).getTime() - createdAtMs >
-    MOBILE_AUTH_REQUEST_TTL_MS
-  ) {
-    await deleteCredentialFromStores(nativeBridge, key);
-    throw new Error("Pending mobile sign-in request has expired.");
-  }
-  return {
-    ...(parsed as MobileAuthRequest),
-    productEndpoints: normalizeProductEndpoints(parsed.productEndpoints),
-  };
+  return await withAuthRequestLock(nativeBridge, async () => {
+    const key = mobileAuthRequestStorageKey(adapter);
+    const { raw } = await readCredential(nativeBridge, key);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as Partial<MobileAuthRequest>;
+    if (
+      typeof parsed.hostUrl !== "string" ||
+      parsed.product !== adapter.product ||
+      typeof parsed.oidcIssuer !== "string" ||
+      typeof parsed.oidcClientId !== "string" ||
+      (parsed.apiBaseUrl !== undefined && typeof parsed.apiBaseUrl !== "string") ||
+      !isOptionalProductEndpoints(parsed.productEndpoints) ||
+      typeof parsed.redirectUri !== "string" ||
+      typeof parsed.state !== "string" ||
+      typeof parsed.codeVerifier !== "string" ||
+      typeof parsed.createdAt !== "string"
+    ) {
+      throw new Error("Stored mobile sign-in request is invalid.");
+    }
+    const createdAtMs = Date.parse(parsed.createdAt);
+    if (!Number.isFinite(createdAtMs)) {
+      throw new Error("Stored mobile sign-in request is invalid.");
+    }
+    if (
+      (now?.() ?? new Date()).getTime() - createdAtMs >
+      MOBILE_AUTH_REQUEST_TTL_MS
+    ) {
+      await deleteCredentialFromStores(nativeBridge, key);
+      throw new Error("Pending mobile sign-in request has expired.");
+    }
+    return {
+      ...(parsed as MobileAuthRequest),
+      productEndpoints: normalizeProductEndpoints(parsed.productEndpoints),
+    };
+  });
 }
 
 async function exchangeHostSession(input: {
@@ -877,6 +952,27 @@ function requireSessionProduct(
   if (session.product !== adapter.product) {
     throw new Error("Mobile session product does not match this app.");
   }
+}
+
+async function readOAuthTokenErrorCode(
+  response: Response,
+): Promise<string | undefined> {
+  try {
+    const raw = await response.text();
+    if (!raw || raw.length > 4096) return undefined;
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      typeof (parsed as { error?: unknown }).error === "string"
+    ) {
+      return (parsed as { error: string }).error.trim().toLowerCase() || undefined;
+    }
+  } catch {
+    // Non-JSON error bodies are never definitive OAuth 2.0 grant refusals.
+  }
+  return undefined;
 }
 
 function stringify(value: unknown): string {

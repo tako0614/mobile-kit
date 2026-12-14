@@ -407,6 +407,50 @@ export function parseTakosumiConnectCallback(
   };
 }
 
+/**
+ * True when an incoming deep-link or web launch URL targets a connect callback
+ * (`<mobileScheme>://connect` or `https://<host>/connect` carrying `host_url`
+ * or matching an explicitly configured callback origin). Used by launch
+ * dispatchers so HTTPS `/connect` callbacks are never swallowed as host routes.
+ */
+export function isTakosumiConnectCallbackUrl(
+  input: string,
+  options: {
+    readonly mobileScheme: string;
+    readonly allowedCallbackOrigins?: readonly string[];
+  },
+): boolean {
+  if (hasControlChars(input)) return false;
+  const raw = input.trim();
+  if (!raw || raw.length > MAX_MOBILE_CONNECT_INPUT_LENGTH) return false;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  const expectedScheme = options.mobileScheme.toLowerCase();
+  if (url.protocol === `${expectedScheme}:`) {
+    return (
+      url.hostname === "connect" &&
+      (url.pathname === "" || url.pathname === "/")
+    );
+  }
+  if (url.protocol === "https:" || url.protocol === "http:") {
+    const isConnectPath =
+      url.pathname === "/connect" || url.pathname === "/connect/";
+    if (!isConnectPath) return false;
+    const allowedOrigins = normalizeAllowedCallbackOrigins(
+      options.allowedCallbackOrigins,
+    );
+    if (url.protocol === "https:" && allowedOrigins.has(url.origin)) {
+      return true;
+    }
+    return url.searchParams.has("host_url") || url.searchParams.has("hostUrl");
+  }
+  return false;
+}
+
 export function parseMobileRouteInput(
   input: string,
   adapter: Pick<MobileProductAdapter, "mobileScheme" | "product"> &
@@ -465,6 +509,12 @@ export function parseMobileRouteInput(
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) return undefined;
   const url = new URL(raw);
   if (url.protocol === "https:" || url.protocol === "http:") {
+    if (
+      (url.pathname === "/connect" || url.pathname === "/connect/") &&
+      (url.searchParams.has("host_url") || url.searchParams.has("hostUrl"))
+    ) {
+      return undefined;
+    }
     return normalizeRoutePayload({
       routeValue: raw,
       expectedProduct,

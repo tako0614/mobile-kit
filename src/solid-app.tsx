@@ -44,9 +44,14 @@ export function renderMobileClientApp<Home>(
   root[mobileClientRootDisposeKey]?.();
   root.replaceChildren();
   const dispose = render(() => <MobileClientApp<Home> {...options} />, root);
+  let disposed = false;
   const trackedDispose = () => {
+    if (disposed) return;
+    disposed = true;
     dispose();
-    delete root[mobileClientRootDisposeKey];
+    if (root[mobileClientRootDisposeKey] === trackedDispose) {
+      delete root[mobileClientRootDisposeKey];
+    }
   };
   root[mobileClientRootDisposeKey] = trackedDispose;
   return trackedDispose;

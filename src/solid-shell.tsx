@@ -1,6 +1,9 @@
 import {
+  createEffect,
+  createMemo,
   createSignal,
   For,
+  on,
   onCleanup,
   onMount,
   Show,
@@ -8,6 +11,7 @@ import {
 } from "solid-js";
 import {
   createMobileClientController,
+  type MobileClientCopy,
   type MobilePushNotificationCallbackInput,
   type MobilePushRegistrationCallbackInput,
   type MobileClientState,
@@ -131,11 +135,23 @@ export interface MobileShellCopy<Home> {
   readonly customHostCenterPlaceholder?: string;
   readonly customHostCenterApplyLabel?: string;
   readonly customHostCenterInvalidMessage?: string;
+  /** Label for returning from a discovered host back to host selection. */
+  readonly changeHostLabel?: string;
+  /** Sign-out button label on active and locked screens. */
+  readonly signOutLabel?: string;
+  /** Password sign-in field and submit button labels. */
+  readonly passwordLabel?: string;
+  readonly passwordSignInLabel?: string;
+  /** Notice shown when a connect payload carries an unverified setup_ticket. */
+  readonly setupReferenceNotice?: string;
+  /** Optional controller status copy overrides forwarded to createMobileClientController. */
+  readonly clientCopy?: MobileClientCopy;
 }
 
 export interface MobileClientShellProps<Home> {
   readonly adapter: MobileProductAdapter;
   readonly nativeBridge: NativeBridge;
+  readonly allowedConnectCallbackOrigins?: readonly string[];
   readonly loadHome: (session: MobileSession) => Promise<Home>;
   readonly registerPush?: (
     input: MobilePushRegistrationCallbackInput,
@@ -173,6 +189,7 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
   const controller = createMobileClientController<Home>({
     adapter: props.adapter,
     nativeBridge: props.nativeBridge,
+    allowedConnectCallbackOrigins: props.allowedConnectCallbackOrigins,
     loadHome: props.loadHome,
     registerPush: props.registerPush,
     unregisterPush: props.unregisterPush,
@@ -194,6 +211,21 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
     openHostRoute: props.openHostRoute,
     sessionUnlock: props.sessionUnlock,
     homeLabel: props.homeLabel,
+    copy: {
+      ...(props.copy.startupFailedStatus
+        ? { startupFailedStatus: props.copy.startupFailedStatus }
+        : {}),
+      ...(props.copy.unlockSessionLabel
+        ? { unlockSessionLabel: props.copy.unlockSessionLabel }
+        : {}),
+      ...(props.copy.knownHostsLabel
+        ? { knownHostsLabel: props.copy.knownHostsLabel }
+        : {}),
+      ...(props.copy.roundtripVerifiedBanner
+        ? { roundtripVerifiedStatus: props.copy.roundtripVerifiedBanner }
+        : {}),
+      ...props.copy.clientCopy,
+    },
     customSignIn: props.customSignIn,
     onAccountScopeRetired: props.onAccountScopeRetired,
   });
@@ -204,7 +236,12 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
     string | undefined
   >();
   const [password, setPassword] = createSignal("");
+  const discoveryHost = createMemo(() => state().discovery?.hostUrl);
+  createEffect(
+    on(discoveryHost, () => setPassword(""), { defer: true }),
+  );
   const [accountsOpen, setAccountsOpen] = createSignal(false);
+  const [openingHostCenter, setOpeningHostCenter] = createSignal(false);
   const [customHostCenterError, setCustomHostCenterError] = createSignal<
     string | undefined
   >();
@@ -259,6 +296,8 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
     actionId: (typeof controller.actions)[number]["id"],
   ) {
     if (actionId === "host") {
+      if (openingHostCenter()) return;
+      setOpeningHostCenter(true);
       setCustomHostCenterError(undefined);
       setHostCenterError(undefined);
       try {
@@ -267,6 +306,8 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
         setHostCenterError(
           mobileErrorMessage(error, "Takosumi を開けませんでした。"),
         );
+      } finally {
+        setOpeningHostCenter(false);
       }
       return;
     }
@@ -281,6 +322,7 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
   }
 
   async function openCustomHostCenter() {
+    if (openingHostCenter()) return;
     const customOrigin = state().hostCenterOriginOverride.trim();
     if (!customOrigin) {
       setCustomHostCenterError(
@@ -298,6 +340,7 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
       );
       return;
     }
+    setOpeningHostCenter(true);
     setCustomHostCenterError(undefined);
     try {
       await controller.openHostCenter({ hostCenterOrigin: customOrigin });
@@ -305,6 +348,8 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
       setCustomHostCenterError(
         mobileErrorMessage(error, "Takosumi を開けませんでした。"),
       );
+    } finally {
+      setOpeningHostCenter(false);
     }
   }
 
@@ -413,7 +458,8 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
             <dt>Setup reference</dt>
             <dd>
               <span class="handoff-pill">
-                Unverified setup reference received.
+                {props.copy.setupReferenceNotice ??
+                  "未確認のセットアップ参照を受信しました。"}
               </span>
             </dd>
           </div>
@@ -456,12 +502,101 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
     }
     return state().accounts.find((account) => account.hostUrl === normalized);
   };
+  function DiscoveryAuthControls(authProps: {
+    readonly discovery: HostDiscovery;
+    readonly oidcLabel: string;
+    readonly passwordInputId: string;
+  }) {
+    onCleanup(() => setPassword(""));
+    const supportsOidc = () =>
+      customSignInHandles(authProps.discovery) ||
+      ((authProps.discovery.authMethods?.oidc ??
+        Boolean(authProps.discovery.oidcIssuer)) &&
+        !mobileClientMissing(authProps.discovery));
+    return (
+      <>
+        <Show when={supportsOidc()}>
+          <button
+            type="button"
+            class="primary"
+            disabled={state().signInLoading}
+            onClick={() => void startSignIn()}
+          >
+            {authProps.oidcLabel}
+          </button>
+        </Show>
+        <Show when={mobileClientMissing(authProps.discovery)}>
+          <p class="status sign-in-unavailable" role="note">
+            {props.copy.signInUnavailableMessage ??
+              "この接続先はモバイルアプリのサインインを有効にしていません。運用者に確認してください。"}
+          </p>
+          <Show when={props.copy.signInUnavailableHelpUrl}>
+            {(helpUrl) => (
+              <button
+                type="button"
+                class="text-button"
+                onClick={() =>
+                  void props.nativeBridge.openExternalUrl(helpUrl())
+                }
+              >
+                {props.copy.signInUnavailableHelpLabel ?? "運用者向けの手順"}
+              </button>
+            )}
+          </Show>
+        </Show>
+        <Show when={authProps.discovery.authMethods?.password}>
+          <form
+            class="password-sign-in"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void signInWithPassword();
+            }}
+          >
+            <label for={authProps.passwordInputId}>
+              {props.copy.passwordLabel ?? "パスワード"}
+            </label>
+            <input
+              id={authProps.passwordInputId}
+              type="password"
+              autocomplete="current-password"
+              value={password()}
+              onInput={(event) => setPassword(event.currentTarget.value)}
+            />
+            <button
+              type="submit"
+              class="secondary"
+              disabled={state().signInLoading}
+            >
+              {props.copy.passwordSignInLabel ?? "パスワードでサインイン"}
+            </button>
+          </form>
+        </Show>
+      </>
+    );
+  }
+
   async function switchAccount(accountId: string) {
     setAccountsOpen(false);
-    await controller.switchAccount(accountId);
+    setPassword("");
+    try {
+      await controller.switchAccount(accountId);
+    } catch {
+      // Failure status is published by the controller.
+    }
+  }
+  async function signOut() {
+    try {
+      await controller.signOut();
+    } catch {
+      // Failure status is published by the controller.
+    }
   }
   async function signOutAccount(accountId: string) {
-    await controller.signOutAccount(accountId);
+    try {
+      await controller.signOutAccount(accountId);
+    } catch {
+      // Failure status is published by the controller.
+    }
   }
   function addAccount() {
     setAccountsOpen(false);
@@ -546,6 +681,7 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                   <button
                     type="button"
                     class="setup-choice setup-choice-primary"
+                    disabled={openingHostCenter()}
                     onClick={() => void selectAction(action().id)}
                   >
                     <Show
@@ -607,6 +743,13 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                   </p>
                 )}
               </Show>
+              <Show when={!startupRetry.failed() && state().status}>
+                {(status) => (
+                  <p class="status" role="status" aria-live="polite">
+                    {status()}
+                  </p>
+                )}
+              </Show>
               <Show when={hostCenterAction()}>
                 <details class="host-center-custom">
                   <summary>
@@ -649,7 +792,11 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                         </p>
                       )}
                     </Show>
-                    <button type="submit" class="secondary">
+                    <button
+                      type="submit"
+                      class="secondary"
+                      disabled={openingHostCenter()}
+                    >
                       {props.copy.customHostCenterApplyLabel ??
                         "この Takosumi で始める"}
                     </button>
@@ -796,8 +943,8 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
 
       <Show
         when={
-          showSetup() &&
-          setupMode() === "choices" &&
+          (!showSetup() || setupMode() === "choices") &&
+          !state().lockedSession &&
           !startupRetry.failed() &&
           !state().discovery &&
           (state().connectionRetryHost || state().connectionError)
@@ -840,7 +987,10 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
             <Show when={props.copy.discoveryDetailsLabel}>
               <p>{current().hostUrl}</p>
               <Show when={state().connectPayload?.setupTicket}>
-                <p class="handoff-pill">Unverified setup reference received.</p>
+                <p class="handoff-pill">
+                  {props.copy.setupReferenceNotice ??
+                    "未確認のセットアップ参照を受信しました。"}
+                </p>
               </Show>
             </Show>
             <Show
@@ -854,34 +1004,11 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                 </details>
               )}
             </Show>
-            <Show
-              when={
-                customSignInHandles(current()) ||
-                ((current().authMethods?.oidc ?? Boolean(current().oidcIssuer)) &&
-                  !mobileClientMissing(current()))
-              }
-            >
-              <button type="button" class="primary" onClick={startSignIn}>
-                {props.copy.oidcSignInLabel ?? "Sign in with OIDC"}
-              </button>
-            </Show>
-            <Show when={mobileClientMissing(current())}>
-              <p class="status sign-in-unavailable" role="note">
-                {props.copy.signInUnavailableMessage ??
-                  "この接続先はモバイルアプリのサインインを有効にしていません。運用者に確認してください。"}
-              </p>
-              <Show when={props.copy.signInUnavailableHelpUrl}>
-                {(helpUrl) => (
-                  <button
-                    type="button"
-                    class="text-button"
-                    onClick={() => void props.nativeBridge.openExternalUrl(helpUrl())}
-                  >
-                    {props.copy.signInUnavailableHelpLabel ?? "運用者向けの手順"}
-                  </button>
-                )}
-              </Show>
-            </Show>
+            <DiscoveryAuthControls
+              discovery={current()}
+              oidcLabel={props.copy.oidcSignInLabel ?? "Sign in with OIDC"}
+              passwordInputId="mobile-password"
+            />
             <Show when={savedAccountForHost(current().hostUrl)}>
               {(saved) => (
                 <button
@@ -894,36 +1021,18 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                 </button>
               )}
             </Show>
-            <Show when={state().addingAccount}>
-              <button
-                type="button"
-                class="text-button"
-                onClick={() => controller.cancelAddAccount()}
-              >
-                {props.copy.cancelAddAccountLabel ?? "キャンセル"}
-              </button>
-            </Show>
-            <Show when={current().authMethods?.password}>
-              <form
-                class="password-sign-in"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void signInWithPassword();
-                }}
-              >
-                <label for="mobile-password">Password</label>
-                <input
-                  id="mobile-password"
-                  type="password"
-                  autocomplete="current-password"
-                  value={password()}
-                  onInput={(event) => setPassword(event.currentTarget.value)}
-                />
-                <button type="submit" class="secondary">
-                  Sign in with password
-                </button>
-              </form>
-            </Show>
+            <button
+              type="button"
+              class="text-button"
+              onClick={() => controller.cancelAddAccount()}
+            >
+              {state().addingAccount
+                ? (props.copy.cancelAddAccountLabel ?? "キャンセル")
+                : (props.copy.changeHostLabel ?? "接続先を変更")}
+            </button>
+            <p class="status" role="status" aria-live="polite">
+              {startupRetry.failed() ? "" : state().status}
+            </p>
           </section>
         )}
       </Show>
@@ -945,7 +1054,7 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                 {props.copy.unlockSessionLabel ?? "Unlock"}
               </button>
             </div>
-            <p class="status">
+            <p class="status" role="status" aria-live="polite">
               {startupRetry.failed() ? "" : state().status}
             </p>
             <Show when={state().accounts.length > 1}>
@@ -956,6 +1065,15 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                 onSelect={(id) => void switchAccount(id)}
               />
             </Show>
+            <button
+              type="button"
+              class="secondary"
+              onClick={() => void signOut()}
+            >
+              {props.copy.signOutLabel ??
+                props.copy.signOutAccountLabel ??
+                "サインアウト"}
+            </button>
           </section>
         )}
       </Show>
@@ -983,19 +1101,11 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
               <Show
                 when={savedAccountForHost(found().hostUrl)}
                 fallback={
-                  <Show
-                    when={!mobileClientMissing(found())}
-                    fallback={
-                      <p class="status sign-in-unavailable" role="note">
-                        {props.copy.signInUnavailableMessage ??
-                          "この接続先はモバイルアプリのサインインを有効にしていません。運用者に確認してください。"}
-                      </p>
-                    }
-                  >
-                    <button type="button" class="primary" onClick={startSignIn}>
-                      {props.copy.signInToAddLabel ?? "サインインして追加"}
-                    </button>
-                  </Show>
+                  <DiscoveryAuthControls
+                    discovery={found()}
+                    oidcLabel={props.copy.signInToAddLabel ?? "サインインして追加"}
+                    passwordInputId="mobile-password-add"
+                  />
                 }
               >
                 {(saved) => (
@@ -1073,10 +1183,10 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                   <button
                     type="button"
                     class="icon-button"
-                    aria-label={props.copy.copyHostUrlLabel ?? "Copy URL"}
+                    aria-label={props.copy.copyHostUrlLabel ?? "URLをコピー"}
                     onClick={() => void copyHostUrl(current())}
                   >
-                    {props.copy.copyHostUrlLabel ?? "Copy URL"}
+                    {props.copy.copyHostUrlLabel ?? "URLをコピー"}
                   </button>
                 </Show>
                 <button
@@ -1086,7 +1196,7 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                   disabled={state().homeLoading}
                   onClick={() => void controller.refreshHome()}
                 >
-                  Refresh
+                  {props.copy.refreshLabel}
                 </button>
               </div>
             </div>
@@ -1131,7 +1241,22 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
                 )}
               </Show>
             </dl>
-            <p class="status">{state().homeStatus}</p>
+            <p class="status" role="status" aria-live="polite">
+              {state().homeStatus}
+            </p>
+            <Show
+              when={
+                !startupRetry.failed() &&
+                state().status &&
+                state().status !== state().homeStatus
+              }
+            >
+              {(status) => (
+                <p class="status" role="status" aria-live="polite">
+                  {status()}
+                </p>
+              )}
+            </Show>
             <Show when={hostCopyStatus()}>
               {(copyStatus) => <p class="status">{copyStatus()}</p>}
             </Show>
@@ -1141,9 +1266,11 @@ export function MobileClientShell<Home>(props: MobileClientShellProps<Home>) {
             <button
               type="button"
               class="secondary"
-              onClick={() => void controller.signOut()}
+              onClick={() => void signOut()}
             >
-              Sign out
+              {props.copy.signOutLabel ??
+                props.copy.signOutAccountLabel ??
+                "サインアウト"}
             </button>
           </section>
         )}

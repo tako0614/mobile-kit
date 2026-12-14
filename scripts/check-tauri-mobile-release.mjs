@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const doctorScript = fileURLToPath(
@@ -12,9 +13,13 @@ const androidManifestScript = fileURLToPath(
   new URL("./apply-tauri-mobile-android-manifest.mjs", import.meta.url),
 );
 
-const doctorArgs = process.argv.slice(2).includes("--strict-native-env")
-  ? process.argv.slice(2)
-  : [...process.argv.slice(2), "--strict-native-env"];
+const appDir = resolvedAppDir();
+const rawArgs = process.argv.slice(2);
+const doctorArgs = [
+  ...rawArgs,
+  ...(rawArgs.includes("--app-dir") ? [] : ["--app-dir", appDir]),
+  ...(rawArgs.includes("--strict-native-env") ? [] : ["--strict-native-env"]),
+];
 
 const checks = [
   {
@@ -25,6 +30,8 @@ const checks = [
     label: "strict generated native push wiring",
     args: [
       nativePushScript,
+      "--app-dir",
+      appDir,
       "--apple-environment",
       "production",
       "--dry-run",
@@ -38,6 +45,8 @@ const checks = [
     label: "strict generated Android manifest hardening",
     args: [
       androidManifestScript,
+      "--app-dir",
+      appDir,
       "--product",
       productArg(),
       "--dry-run",
@@ -45,6 +54,13 @@ const checks = [
     ],
   },
 ];
+
+function resolvedAppDir() {
+  const argv = process.argv.slice(2);
+  const index = argv.indexOf("--app-dir");
+  const value = index >= 0 ? argv[index + 1] : undefined;
+  return path.resolve(value ?? process.cwd());
+}
 
 function productArg() {
   const argv = process.argv.slice(2);

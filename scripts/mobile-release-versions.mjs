@@ -103,9 +103,10 @@ function readCargoPackage(appDir, issues) {
     );
     return undefined;
   }
-  const section = tomlSection(readFileSync(filePath, "utf8"), "package");
-  const name = quotedTomlValue(section, "name");
-  const version = quotedTomlValue(section, "version");
+  const parsed = parseToml(readFileSync(filePath, "utf8"));
+  const pkg = parsed?.package;
+  const name = optionalText(pkg?.name);
+  const version = optionalText(pkg?.version);
   if (!name || !version) {
     issues.push(
       versionIssue(
@@ -134,23 +135,67 @@ function readCargoLockVersion(appDir, packageName, issues) {
     return undefined;
   }
   if (!packageName) return undefined;
-  const blocks = readFileSync(filePath, "utf8")
-    .split(/^\[\[package\]\]\s*$/mu)
-    .slice(1);
-  for (const block of blocks) {
-    if (quotedTomlValue(block, "name") !== packageName) continue;
-    const version = quotedTomlValue(block, "version");
+  const parsed = parseToml(readFileSync(filePath, "utf8"));
+  const packages = Array.isArray(parsed?.package) ? parsed.package : [];
+  // Local workspace crates in Cargo.lock omit `source`; registry/git
+  // dependencies always declare `source`. Filter to source-less local entries
+  // so a registry dependency sharing the package name can never shadow the app.
+  const localMatches = packages.filter(
+    (entry) =>
+      optionalText(entry?.name) === packageName &&
+      optionalText(entry?.source) === undefined,
+  );
+  if (localMatches.length > 1) {
+    issues.push(
+      versionIssue(
+        "version.cargo_lock_package_ambiguous",
+        "Cargo.lock contains multiple local package entries with the same name.",
+        `src-tauri/Cargo.lock has ${localMatches.length} source-less package entries for ${packageName}.`,
+        "Resolve duplicate local workspace crate names in src-tauri/Cargo.lock before release.",
+      ),
+    );
+    return undefined;
+  }
+  if (localMatches.length === 1) {
+    const version = optionalText(localMatches[0]?.version);
     if (version) return version;
   }
   issues.push(
     versionIssue(
       "version.cargo_lock_package_missing",
       "Cargo.lock does not contain the mobile Rust package.",
-      `src-tauri/Cargo.lock has no package entry for ${packageName}.`,
+      `src-tauri/Cargo.lock has no local package entry for ${packageName}.`,
       "Regenerate src-tauri/Cargo.lock from the current Cargo.toml.",
     ),
   );
   return undefined;
+}
+
+function parseToml(source) {
+  if (typeof Bun !== "undefined" && typeof Bun.TOML?.parse === "function") {
+    try {
+      return Bun.TOML.parse(source);
+    } catch {
+      return undefined;
+    }
+  }
+  const section = tomlSection(source, "package");
+  if (section) {
+    return {
+      package: {
+        name: quotedTomlValue(section, "name"),
+        version: quotedTomlValue(section, "version"),
+      },
+    };
+  }
+  const blocks = source.split(/^\[\[package\]\]\s*$/mu).slice(1);
+  return {
+    package: blocks.map((block) => ({
+      name: quotedTomlValue(block, "name"),
+      version: quotedTomlValue(block, "version"),
+      source: quotedTomlValue(block, "source"),
+    })),
+  };
 }
 
 function compareVersion(

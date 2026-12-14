@@ -5,6 +5,11 @@ export interface CanSubmitMobileTextInput {
   readonly requireContent?: boolean;
 }
 
+/**
+ * Remaining character budget measured in UTF-16 code units (`string.length`),
+ * matching HTML `<input maxlength>` / `<textarea maxlength>` and product input
+ * validators consistently across all mobile shells.
+ */
 export function mobileTextRemaining(value: string, maxLength: number): number {
   return maxLength - value.length;
 }
@@ -16,6 +21,7 @@ export function mobileOptionalText(value: unknown): string | undefined {
 }
 
 export interface MobilePlainTextOptions {
+  /** Maximum length in UTF-16 code units; truncation never splits surrogate pairs. */
   readonly maxLength?: number;
 }
 
@@ -27,8 +33,14 @@ export function mobilePlainText(
   const text = mobileOptionalText(value.replace(/<[^>]*>/g, ""));
   if (!text) return undefined;
   if (typeof options.maxLength !== "number") return text;
-  const length = Math.max(0, Math.trunc(options.maxLength));
-  return Array.from(text).slice(0, length).join("");
+  const limit = Math.max(0, Math.trunc(options.maxLength));
+  if (text.length <= limit) return text;
+  let result = "";
+  for (const ch of text) {
+    if (result.length + ch.length > limit) break;
+    result += ch;
+  }
+  return result;
 }
 
 export function isMobileTextPresent(value: string): boolean {

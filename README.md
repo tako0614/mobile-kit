@@ -441,12 +441,12 @@ release-status and evidence gates to require the delivery backend,
 provider-error cleanup, token replacement, and physical-device evidence.
 
 Each product shell runs the same gates from its own package directory.
-`bun run mobile:native-release-check` is the native release-readiness gate:
+`bun run release:native-check` is the native release-readiness gate:
 it checks toolchain and generated-project wiring and turns warnings into
-failures. `bun run mobile:release-evidence-check` verifies product release
+failures. `bun run release:evidence-check` verifies product release
 evidence for signed artifacts, store upload references, store screenshots,
 device smoke, native security, mobile OIDC integration, and remote push.
-`bun run mobile:release-status` reports implementation, environment,
+`bun run release:status` reports implementation, environment,
 operator, and evidence blocker categories without failing, which is useful
 while the apps are not yet store-ready. `bun run release:check` runs the
 full release gate. Keep these gates separate so day-to-day mobile shell work

@@ -93,16 +93,20 @@ function ensureToolsNamespace(xml) {
 }
 
 function upsertApplicationAttribute(xml, name, value) {
-  const existing = new RegExp(
-    `(<application\\b[^>]*?\\s${name.replace(":", "\\:")}=")[^"]*(")`,
-  );
-  if (existing.test(xml)) {
-    return xml.replace(existing, `$1${value}$2`);
-  }
-  return xml.replace(
-    /<application\b/,
-    (match) => `${match}\n        ${name}="${value}"`,
-  );
+  let updated = false;
+  const escapedName = name.replace(":", "\\:");
+  const attrRe = new RegExp(`(\\s${escapedName}\\s*=\\s*)(["'])[^"']*\\2`);
+  return xml.replace(/<!--[\s\S]*?-->|<application\b[^>]*>/g, (token) => {
+    if (token.startsWith("<!--") || updated) return token;
+    updated = true;
+    if (attrRe.test(token)) {
+      return token.replace(attrRe, `$1"${value}"`);
+    }
+    return token.replace(
+      /^<application\b/,
+      (match) => `${match}\n        ${name}="${value}"`,
+    );
+  });
 }
 
 function ensureOptionalCameraFeatures(xml) {
@@ -116,6 +120,7 @@ function ensureOptionalCameraFeatures(xml) {
   const OPTIONAL_CAMERA_FEATURES = [
     {
       name: "android.hardware.camera.any",
+      needsToolsReplace: true,
       // Only this one is merged in as an element, so only this one needs to
       // override the merger's required="true".
       lines: [
@@ -127,22 +132,75 @@ function ensureOptionalCameraFeatures(xml) {
     },
     {
       name: "android.hardware.camera",
+      needsToolsReplace: false,
       lines: [
         '    <uses-feature android:name="android.hardware.camera" android:required="false" />',
       ],
     },
     {
       name: "android.hardware.camera.autofocus",
+      needsToolsReplace: false,
       lines: [
         '    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />',
       ],
     },
   ];
 
-  const missing = OPTIONAL_CAMERA_FEATURES.filter(
-    (feature) => !xml.includes(`android:name="${feature.name}"`),
-  );
-  if (missing.length === 0) return xml;
+  let updated = xml;
+  const missing = [];
+  for (const feature of OPTIONAL_CAMERA_FEATURES) {
+    const escapedName = feature.name.replace(/\./g, "\\.");
+    const nameAttrRe = new RegExp(
+      `\\bandroid:name\\s*=\\s*(["'])${escapedName}\\1`,
+    );
+    let found = false;
+    // Skip XML comments and match ONLY live opening <uses-feature ...> tags
+    // (never spanning across `>` into sibling features or closing tags).
+    updated = updated.replace(
+      /<!--[\s\S]*?-->|<uses-feature\b[^>]*>/g,
+      (token) => {
+        if (token.startsWith("<!--")) return token;
+        if (!nameAttrRe.test(token)) return token;
+        found = true;
+        let next = token;
+        if (/\bandroid:required\s*=\s*(["'])[^"']*\1/.test(next)) {
+          next = next.replace(
+            /\bandroid:required\s*=\s*(["'])[^"']*\1/,
+            'android:required="false"',
+          );
+        } else {
+          next = next.replace(/(\s*\/?>)$/, ' android:required="false"$1');
+        }
+        if (feature.needsToolsReplace) {
+          if (/\btools:replace\s*=\s*(["'])([^"']*)\1/.test(next)) {
+            next = next.replace(
+              /\btools:replace\s*=\s*(["'])([^"']*)\1/,
+              (m, _quote, list) => {
+                const items = list
+                  .split(",")
+                  .map((item) => item.trim())
+                  .filter(Boolean);
+                return items.includes("android:required")
+                  ? m
+                  : `tools:replace="${[...items, "android:required"].join(",")}"`;
+              },
+            );
+          } else {
+            next = next.replace(
+              /(\s*\/?>)$/,
+              ' tools:replace="android:required"$1',
+            );
+          }
+        }
+        return next;
+      },
+    );
+    if (!found) {
+      missing.push(feature);
+    }
+  }
+
+  if (missing.length === 0) return updated;
   const block = [
     "    <!-- QR scanning is one optional entry path, so no camera capability may be",
     "         a Play install filter. -->",
@@ -150,11 +208,16 @@ function ensureOptionalCameraFeatures(xml) {
     "",
     "",
   ].join("\n");
-  const patched = xml.replace(
-    /^([ \t]*)<application\b/m,
-    (match) => `${block}${match}`,
+  let inserted = false;
+  const patched = updated.replace(
+    /<!--[\s\S]*?-->|^([ \t]*)<application\b/gm,
+    (match) => {
+      if (match.startsWith("<!--") || inserted) return match;
+      inserted = true;
+      return `${block}${match}`;
+    },
   );
-  if (patched === xml) {
+  if (!inserted) {
     // The anchor moved (e.g. <manifest> and <application> share a line). Failing
     // loudly beats reporting success for an insertion that silently did nothing.
     fail(

@@ -5,6 +5,12 @@ import path from "node:path";
 import { inspectMobileReleaseVersions } from "./mobile-release-versions.mjs";
 import { inspectAndroidDevScript } from "./android-dev-script.mjs";
 import { inspectCargoPluginPlatforms } from "./cargo-plugin-platforms.mjs";
+import {
+  findAppleAppInfoPlists,
+  readRootApsEnvironmentStrict,
+  readRootPlistStringStrict,
+  TAKOS_APNS_ENVIRONMENT_PLIST_KEY,
+} from "./apple-entitlements.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 const appDir = path.resolve(args.appDir ?? process.cwd());
@@ -110,6 +116,9 @@ const keystorePluginIos = readText(
 const mobilePushPluginCargoToml = readText(
   "src-tauri/plugins/mobile-push/Cargo.toml",
 );
+const mobilePushPluginAndroidGradle = readText(
+  "src-tauri/plugins/mobile-push/android/build.gradle.kts",
+);
 const mobilePushPluginAndroid = readText(
   "src-tauri/plugins/mobile-push/android/src/main/java/MobilePushPlugin.kt",
 );
@@ -166,6 +175,7 @@ checkRemotePushPlugin(remotePushPlugin, {
   libRs,
   nativeTs,
   mobilePushPluginCargoToml,
+  mobilePushPluginAndroidGradle,
   mobilePushPluginAndroid,
   mobilePushPluginAndroidRuntime,
   mobilePushPluginAndroidService,
@@ -368,6 +378,83 @@ function checkIconFiles() {
   ]) {
     checkFile(`src-tauri/${icon}`);
   }
+  checkIosIconsOpaque();
+}
+
+function checkIosIconsOpaque() {
+  const iosIconsDir = path.join(appDir, "src-tauri/icons/ios");
+  if (!existsSync(iosIconsDir)) return;
+  const pngFiles = collectFiles(iosIconsDir).filter((filePath) =>
+    filePath.toLowerCase().endsWith(".png"),
+  );
+  if (pngFiles.length === 0) return;
+  const nonOpaque = [];
+  for (const filePath of pngFiles) {
+    const issue = inspectIosPngOpacity(filePath);
+    if (issue) {
+      nonOpaque.push(`${path.relative(appDir, filePath)} (${issue})`);
+    }
+  }
+  expect(
+    nonOpaque.length === 0,
+    nonOpaque.length === 0
+      ? `iOS app icons are opaque PNGs without an alpha channel (${pngFiles.length} files)`
+      : `iOS app icons must be opaque RGB PNGs without an alpha channel: ${nonOpaque.join(", ")}`,
+  );
+}
+
+function inspectIosPngOpacity(filePath) {
+  const bytes = readFileSync(filePath);
+  const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (
+    bytes.length < 33 ||
+    pngSig.some((expected, index) => bytes[index] !== expected)
+  ) {
+    return "invalid PNG signature";
+  }
+  let offset = 8;
+  let colorType = undefined;
+  let sawIhdr = false;
+  let sawIdat = false;
+  let sawIend = false;
+  while (offset < bytes.length) {
+    if (offset + 12 > bytes.length) {
+      return "truncated PNG chunk header";
+    }
+    const length = bytes.readUInt32BE(offset);
+    if (offset + 12 + length > bytes.length) {
+      return "truncated PNG chunk payload";
+    }
+    const type = bytes.toString("ascii", offset + 4, offset + 8);
+    if (!sawIhdr) {
+      if (type !== "IHDR" || length !== 13) {
+        return "invalid PNG IHDR chunk";
+      }
+      sawIhdr = true;
+      colorType = bytes[offset + 8 + 9];
+      if (colorType === 4 || colorType === 6) {
+        return `colorType=${colorType} includes alpha channel`;
+      }
+      if (colorType !== 0 && colorType !== 2 && colorType !== 3) {
+        return `unsupported PNG colorType=${colorType}`;
+      }
+    } else if (type === "tRNS") {
+      // Per PNG spec §11.3.2.1, tRNS introduces transparency for color types 0, 2, and 3.
+      return `colorType=${colorType} PNG includes tRNS transparency chunk`;
+    } else if (type === "IDAT") {
+      sawIdat = true;
+    } else if (type === "IEND") {
+      if (length !== 0) return "invalid PNG IEND chunk length";
+      sawIend = true;
+      offset += 12 + length;
+      break;
+    }
+    offset += 12 + length;
+  }
+  if (!sawIhdr || !sawIdat || !sawIend) {
+    return "incomplete PNG missing required IHDR/IDAT/IEND chunks";
+  }
+  return undefined;
 }
 
 function requiredBundleIcons() {
@@ -840,6 +927,7 @@ function checkRemotePushPlugin(
     libRs,
     nativeTs,
     mobilePushPluginCargoToml,
+    mobilePushPluginAndroidGradle,
     mobilePushPluginAndroid,
     mobilePushPluginAndroidRuntime,
     mobilePushPluginAndroidService,
@@ -882,6 +970,13 @@ function checkRemotePushPlugin(
       mobilePushPluginCargoToml.includes('license = "AGPL-3.0-only"') &&
       !mobilePushPluginCargoToml.includes('tauri-plugin-mobile-push = "0.1.4"'),
     "mobile-push plugin is private, product-licensed, and not the community alpha package",
+  );
+  expect(
+    hasGradleDependencyDeclaration(
+      mobilePushPluginAndroidGradle,
+      "androidx.appcompat:appcompat",
+    ),
+    "Android mobile-push plugin declares androidx.appcompat:appcompat",
   );
   expect(
     mobilePushPluginAndroidService.includes("FirebaseMessagingService") &&
@@ -927,32 +1022,43 @@ function checkRemotePushPlugin(
       !mobilePushPluginIos.includes("activeListeners"),
     "native push uses an idempotent event barrier without a parallel listener count",
   );
+  const swiftCode = stripSwiftComments(mobilePushPluginIos);
   expect(
-    mobilePushPluginIos.includes("registerForRemoteNotifications()") &&
-      mobilePushPluginIos.includes(
+    swiftCode.includes("registerForRemoteNotifications()") &&
+      swiftCode.includes(
         "didRegisterForRemoteNotificationsWithDeviceToken",
       ) &&
-      mobilePushPluginIos.includes(
+      swiftCode.includes(
         "didFailToRegisterForRemoteNotificationsWithError",
       ) &&
-      mobilePushPluginIos.includes("requestAuthorization") &&
-      mobilePushPluginIos.includes('return "sandbox"') &&
-      mobilePushPluginIos.includes('return "production"') &&
-      mobilePushPluginIos.includes("SecTaskCopyValueForEntitlement") &&
-      mobilePushPluginIos.includes("aps-environment") &&
-      !mobilePushPluginIos.includes("#if DEBUG") &&
-      mobilePushPluginIos.includes("tokenRequestTimeoutSeconds") &&
-      mobilePushPluginIos.includes("timeoutPendingTokenInvoke") &&
-      mobilePushPluginIos.includes("unregisterForRemoteNotifications()") &&
-      mobilePushPluginIos.includes("registrationRequested") &&
-      mobilePushPluginIos.includes("UNPushNotificationTrigger.self") &&
-      !mobilePushPluginIos.includes("UserDefaults"),
-    "iOS plugin separates permission from bounded session registration, unregisters on logout, and derives APNs environment from the signed entitlement",
+      swiftCode.includes("requestAuthorization") &&
+      /\breturn\s+"sandbox"/.test(swiftCode) &&
+      /\breturn\s+"production"/.test(swiftCode) &&
+      swiftCode.includes("Bundle.main.url") &&
+      swiftCode.includes('"embedded"') &&
+      swiftCode.includes('"mobileprovision"') &&
+      swiftCode.includes("PropertyListSerialization") &&
+      swiftCode.includes('"Entitlements"') &&
+      swiftCode.includes('"aps-environment"') &&
+      /\bobject\s*\(\s*forInfoDictionaryKey\s*:/.test(swiftCode) &&
+      swiftCode.includes(`"${TAKOS_APNS_ENVIRONMENT_PLIST_KEY}"`) &&
+      !/\bSecTaskCreateFromSelf\b/.test(swiftCode) &&
+      !/\bSecTaskCopyValueForEntitlement\b/.test(swiftCode) &&
+      !/#\s*if\s+DEBUG\b/.test(swiftCode) &&
+      !/\?\?\s*"production"/.test(swiftCode) &&
+      !/\bdefault\s*:\s*return\s*"production"/.test(swiftCode) &&
+      swiftCode.includes("tokenRequestTimeoutSeconds") &&
+      swiftCode.includes("timeoutPendingTokenInvoke") &&
+      swiftCode.includes("unregisterForRemoteNotifications()") &&
+      swiftCode.includes("registrationRequested") &&
+      swiftCode.includes("UNPushNotificationTrigger.self") &&
+      !/\bUserDefaults\b/.test(swiftCode),
+    "iOS plugin separates permission from bounded session registration, unregisters on logout, and derives APNs environment fail-closed from embedded.mobileprovision and build-synced Info.plist TakosApnsEnvironment without macOS-only SecTask APIs",
   );
   expect(
-    mobilePushPluginIos.includes("notification-received") &&
-      mobilePushPluginIos.includes("notification-tapped") &&
-      mobilePushPluginIos.includes("token-refresh"),
+    swiftCode.includes("notification-received") &&
+      swiftCode.includes("notification-tapped") &&
+      swiftCode.includes("token-refresh"),
     "iOS plugin exposes notification and token-refresh lifecycle events",
   );
   checkRemotePushNativeProjectFiles();
@@ -973,7 +1079,8 @@ function checkIosPushEntitlement() {
     return;
   }
 
-  const entitlementFiles = collectFiles(appleDir).filter((filePath) =>
+  const appleFiles = collectFiles(appleDir);
+  const entitlementFiles = appleFiles.filter((filePath) =>
     filePath.endsWith(".entitlements"),
   );
   if (entitlementFiles.length === 0) {
@@ -984,29 +1091,202 @@ function checkIosPushEntitlement() {
     return;
   }
 
-  const environments = entitlementFiles
-    .map((filePath) => readApsEnvironment(readFileSync(filePath, "utf8")))
-    .filter((value) => value !== undefined);
-  if (environments.length === 0) {
+  const environments = [];
+  for (const filePath of entitlementFiles) {
+    const parsed = readRootApsEnvironmentStrict(readFileSync(filePath, "utf8"));
+    if (!parsed.ok) {
+      warn(
+        `iOS aps-environment entitlement is malformed in ${path.relative(appDir, filePath)}: ${parsed.error}`,
+        true,
+      );
+      return;
+    }
+    if (parsed.value !== undefined) {
+      environments.push(parsed.value);
+    }
+  }
+  const uniqueEnvironments = [...new Set(environments)];
+  if (uniqueEnvironments.length === 0) {
     warn("iOS aps-environment entitlement is missing", true);
-  } else if (
-    environments.every(
+    return;
+  }
+  if (
+    !uniqueEnvironments.every(
       (environment) =>
         environment === "development" || environment === "production",
     )
   ) {
-    ok(
-      `iOS aps-environment entitlement is valid: ${[...new Set(environments)].join(", ")}`,
-    );
-  } else {
     warn("iOS aps-environment entitlement has an invalid value", true);
+    return;
   }
+  ok(
+    `iOS aps-environment entitlement is valid: ${uniqueEnvironments.join(", ")}`,
+  );
+
+  // Verify generated app Info.plist TakosApnsEnvironment matches the signed
+  // aps-environment entitlement so App Store builds (which lack
+  // embedded.mobileprovision per Apple TN3125) resolve the same environment.
+  const infoPlists = findAppleAppInfoPlists(appleFiles, appleDir);
+  if (infoPlists.length === 0) {
+    warn(
+      `iOS app Info.plist is missing under src-tauri/gen/apple; ${TAKOS_APNS_ENVIRONMENT_PLIST_KEY} cannot be verified for App Store builds`,
+      true,
+    );
+    return;
+  }
+  for (const filePath of infoPlists) {
+    const parsed = readRootPlistStringStrict(
+      readFileSync(filePath, "utf8"),
+      TAKOS_APNS_ENVIRONMENT_PLIST_KEY,
+    );
+    if (!parsed.ok) {
+      warn(
+        `iOS Info.plist ${TAKOS_APNS_ENVIRONMENT_PLIST_KEY} is malformed in ${path.relative(appDir, filePath)}: ${parsed.error}`,
+        true,
+      );
+      return;
+    }
+    if (!parsed.value || !uniqueEnvironments.includes(parsed.value)) {
+      warn(
+        `iOS Info.plist ${TAKOS_APNS_ENVIRONMENT_PLIST_KEY} (${parsed.value ?? "missing"}) does not match aps-environment (${uniqueEnvironments.join(", ")}) in ${path.relative(appDir, filePath)}; run tauri:native-push:apply`,
+        true,
+      );
+      return;
+    }
+  }
+  ok(
+    `iOS Info.plist ${TAKOS_APNS_ENVIRONMENT_PLIST_KEY} matches aps-environment: ${uniqueEnvironments.join(", ")}`,
+  );
 }
 
-function readApsEnvironment(xml) {
-  return xml.match(
-    /<key>\s*aps-environment\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/,
-  )?.[1];
+function hasGradleDependencyDeclaration(gradleText, coordinate) {
+  const code = stripGradleCommentsPreservingStrings(gradleText);
+  const escaped = coordinate.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const pattern = new RegExp(
+    `\\b(?:implementation|api|runtimeOnly)\\s*\\(?\\s*["']${escaped}(?::[^"']+)?["']\\s*\\)?`,
+  );
+  return pattern.test(code);
+}
+
+function stripGradleCommentsPreservingStrings(text) {
+  let out = "";
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    const next = text[index + 1];
+    if (ch === "/" && next === "/") {
+      index += 2;
+      while (index < text.length && text[index] !== "\n") index += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      index += 2;
+      while (index < text.length) {
+        if (text[index] === "*" && text[index + 1] === "/") {
+          index += 2;
+          break;
+        }
+        if (text[index] === "\n") out += "\n";
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out += ch;
+      index += 1;
+      while (index < text.length) {
+        if (text[index] === "\\" && index + 1 < text.length) {
+          out += text.slice(index, index + 2);
+          index += 2;
+          continue;
+        }
+        out += text[index];
+        if (text[index] === quote) {
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+      continue;
+    }
+    out += ch;
+    index += 1;
+  }
+  return out;
+}
+
+function stripSwiftComments(text) {
+  let out = "";
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    const next = text[index + 1];
+    if (ch === "/" && next === "/") {
+      index += 2;
+      while (index < text.length && text[index] !== "\n") index += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      index += 2;
+      while (index < text.length && depth > 0) {
+        if (text[index] === "/" && text[index + 1] === "*") {
+          depth += 1;
+          index += 2;
+          continue;
+        }
+        if (text[index] === "*" && text[index + 1] === "/") {
+          depth -= 1;
+          index += 2;
+          continue;
+        }
+        if (text[index] === "\n") out += "\n";
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      if (text.startsWith('"""', index)) {
+        out += '"""';
+        index += 3;
+        while (index < text.length) {
+          if (text[index] === "\\" && index + 1 < text.length) {
+            out += text.slice(index, index + 2);
+            index += 2;
+            continue;
+          }
+          if (text.startsWith('"""', index)) {
+            out += '"""';
+            index += 3;
+            break;
+          }
+          out += text[index];
+          index += 1;
+        }
+        continue;
+      }
+      out += ch;
+      index += 1;
+      while (index < text.length) {
+        if (text[index] === "\\" && index + 1 < text.length) {
+          out += text.slice(index, index + 2);
+          index += 2;
+          continue;
+        }
+        out += text[index];
+        if (text[index] === '"') {
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+      continue;
+    }
+    out += ch;
+    index += 1;
+  }
+  return out;
 }
 
 function checkAndroidFirebaseProjectFiles() {
@@ -1041,10 +1321,17 @@ function checkAndroidFirebaseProjectFiles() {
   const gradleText = gradleFiles
     .map((filePath) => readFileSync(filePath, "utf8"))
     .join("\n");
+  const activeGradleCode = stripGradleCommentsPreservingStrings(gradleText);
   if (
-    gradleText.includes("com.google.gms.google-services") &&
-    gradleText.includes("firebase-messaging") &&
-    gradleText.includes("firebase-installations")
+    activeGradleCode.includes("com.google.gms.google-services") &&
+    hasGradleDependencyDeclaration(
+      gradleText,
+      "com.google.firebase:firebase-messaging",
+    ) &&
+    hasGradleDependencyDeclaration(
+      gradleText,
+      "com.google.firebase:firebase-installations",
+    )
   ) {
     ok("Android Firebase Messaging and Installations Gradle wiring is present");
   } else {

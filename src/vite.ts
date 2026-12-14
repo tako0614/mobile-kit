@@ -27,8 +27,14 @@ export function createTauriMobileViteConfig(
       alias: input.resolveMobileKitFromPackage
         ? {}
         : {
+            "@takosjp/mobile-kit/mobile-shell.css": fileURLToPath(
+              new URL("src/mobile-shell.css", mobileKitRoot),
+            ),
             "@takosjp/mobile-kit/solid": fileURLToPath(
               new URL("src/solid.ts", mobileKitRoot),
+            ),
+            "@takosjp/mobile-kit/vite": fileURLToPath(
+              new URL("src/vite.ts", mobileKitRoot),
             ),
             "@takosjp/mobile-kit": fileURLToPath(
               new URL("src/index.ts", mobileKitRoot),

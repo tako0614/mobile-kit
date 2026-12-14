@@ -51,6 +51,18 @@ export interface SaveMobileAccountSessionInput extends MobileAccountStoreInput {
    * refresh that finishes after sign-out cannot bring the account back.
    */
   readonly onlyIfExisting?: boolean;
+  /**
+   * When set together with `onlyIfExisting`, refuses to overwrite a saved
+   * session whose stored refresh token no longer matches this value (for
+   * example, when a newer OIDC sign-in replaced the account's tokens while an
+   * older background refresh was in flight).
+   */
+  readonly expectedRefreshToken?: string;
+  /**
+   * Optional cancellation/ownership predicate checked before persisting the
+   * credential and again before committing the replacement account list.
+   */
+  readonly shouldCommit?: () => boolean;
   readonly now?: () => Date;
 }
 
@@ -102,6 +114,16 @@ export async function loadMobileAccounts(
 export async function saveMobileAccountSession(
   input: SaveMobileAccountSessionInput,
 ): Promise<MobileAccountSummary | undefined> {
+  return (await saveMobileAccountSessionWithEviction(input)).row;
+}
+
+/** Internal controller seam that also reports any saved accounts evicted at the account limit. */
+export async function saveMobileAccountSessionWithEviction(
+  input: SaveMobileAccountSessionInput,
+): Promise<{
+  readonly row?: MobileAccountSummary;
+  readonly evicted: readonly MobileAccountSummary[];
+}> {
   return await withAccountLock(input.nativeBridge, async () => {
     // An unreadable legacy value is superseded by the session being saved.
     await migrateLegacySessionLocked(input, { discardInvalid: true });
@@ -225,7 +247,10 @@ export async function removeActiveMobileAccountSession(
 
 async function saveAccountSessionLocked(
   input: SaveMobileAccountSessionInput,
-): Promise<MobileAccountSummary | undefined> {
+): Promise<{
+  readonly row?: MobileAccountSummary;
+  readonly evicted: readonly MobileAccountSummary[];
+}> {
   const session = input.session;
   if (session.product !== input.adapter.product) {
     throw new Error("Mobile session product does not match this app.");
@@ -237,14 +262,43 @@ async function saveAccountSessionLocked(
   const existing = list.accounts.find(
     (account) => mobileAccountIdentity(account) === identity,
   );
-  if (!existing && input.onlyIfExisting) return undefined;
+  if (!existing && input.onlyIfExisting) return { evicted: [] };
+  if (input.shouldCommit && !input.shouldCommit()) return { evicted: [] };
+  const isNewSlot = !existing;
   const id = existing?.id ?? createAccountId();
+  const slotKey = mobileAccountSessionStorageKey(input.adapter, id);
+  const previousRaw = existing
+    ? await mobileCredentialStore(input.nativeBridge).get(slotKey)
+    : undefined;
+  if (input.expectedRefreshToken !== undefined) {
+    if (!previousRaw) return { evicted: [] };
+    try {
+      const previousSession = parseStoredMobileSession(
+        previousRaw,
+        input.adapter.product,
+      );
+      if (previousSession.refreshToken !== input.expectedRefreshToken) {
+        return { evicted: [] };
+      }
+    } catch {
+      return { evicted: [] };
+    }
+  }
+  if (input.shouldCommit && !input.shouldCommit()) return { evicted: [] };
   const stored: MobileSession = { ...session, hostUrl, accountId };
-  await writeCredential(
-    input.nativeBridge,
-    mobileAccountSessionStorageKey(input.adapter, id),
-    JSON.stringify(stored),
-  );
+  await writeCredential(input.nativeBridge, slotKey, JSON.stringify(stored));
+  if (input.shouldCommit && !input.shouldCommit()) {
+    if (previousRaw !== undefined) {
+      await writeCredential(input.nativeBridge, slotKey, previousRaw).catch(
+        () => undefined,
+      );
+    } else if (isNewSlot) {
+      await deleteCredentialFromStores(input.nativeBridge, slotKey).catch(
+        () => undefined,
+      );
+    }
+    return { evicted: [] };
+  }
   const label =
     boundedText(session.accountLabel, MAX_LABEL_LENGTH) ?? existing?.label;
   const row: MobileAccountSummary = {
@@ -261,22 +315,44 @@ async function saveAccountSessionLocked(
       ? id
       : list.activeId;
   let accounts = [row, ...list.accounts.filter((account) => account.id !== id)];
+  const evicted: MobileAccountSummary[] = [];
   if (accounts.length > ACCOUNT_LIMIT) {
     // Keep the most recently used rows and always the active one.
     const keep = accounts.slice(0, ACCOUNT_LIMIT);
     const active = accounts.find((account) => account.id === activeId);
     if (active && !keep.includes(active)) keep[keep.length - 1] = active;
     for (const account of accounts) {
-      if (keep.includes(account)) continue;
-      await deleteCredentialFromStores(
-        input.nativeBridge,
-        mobileAccountSessionStorageKey(input.adapter, account.id),
-      );
+      if (!keep.includes(account)) evicted.push(account);
     }
     accounts = keep;
   }
-  await writeAccountList(input, { activeId, accounts });
-  return row;
+  // Commit the replacement account list before removing evicted credentials so
+  // a list-write failure never leaves a persisted account row without its
+  // credential or loses its retirement notification. If the list write itself
+  // fails for a newly allocated slot, clean up that uncommitted slot (or
+  // record it for later orphan cleanup) so failed writes never leak slots.
+  try {
+    await writeAccountList(input, { activeId, accounts });
+  } catch (error) {
+    if (previousRaw !== undefined) {
+      await writeCredential(input.nativeBridge, slotKey, previousRaw).catch(
+        () => undefined,
+      );
+    } else if (isNewSlot) {
+      try {
+        await deleteCredentialFromStores(input.nativeBridge, slotKey);
+      } catch {
+        const orphaned = new Set(await readOrphanedCredentialKeys(input));
+        orphaned.add(slotKey);
+        await writeOrphanedCredentialKeys(input, [...orphaned]).catch(
+          () => undefined,
+        );
+      }
+    }
+    throw error;
+  }
+  await cleanupOrphanedAccountCredentials(input, accounts, evicted);
+  return { row, evicted };
 }
 
 async function loadAccountSessionLocked(
@@ -657,6 +733,73 @@ function isOptionalStringRecord(value: unknown): boolean {
       Object.values(value as Record<string, unknown>).every(
         (entry) => typeof entry === "string",
       ))
+  );
+}
+
+function mobileOrphanedCredentialListStorageKey(
+  adapter: MobileProductAdapter,
+): string {
+  return `${mobileAccountListStorageKey(adapter)}.orphans`;
+}
+
+async function readOrphanedCredentialKeys(
+  input: MobileAccountStoreInput,
+): Promise<string[]> {
+  try {
+    const raw = await accountListStore(input.nativeBridge).get(
+      mobileOrphanedCredentialListStorageKey(input.adapter),
+    );
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+async function writeOrphanedCredentialKeys(
+  input: MobileAccountStoreInput,
+  keys: readonly string[],
+): Promise<void> {
+  const store = accountListStore(input.nativeBridge);
+  const storageKey = mobileOrphanedCredentialListStorageKey(input.adapter);
+  if (keys.length === 0) {
+    await store.delete(storageKey);
+    return;
+  }
+  await store.set(storageKey, JSON.stringify(keys));
+}
+
+async function cleanupOrphanedAccountCredentials(
+  input: MobileAccountStoreInput,
+  keptAccounts: readonly MobileAccountSummary[],
+  evictedAccounts: readonly MobileAccountSummary[],
+): Promise<void> {
+  const remaining = new Set(await readOrphanedCredentialKeys(input));
+  for (const account of evictedAccounts) {
+    remaining.add(mobileAccountSessionStorageKey(input.adapter, account.id));
+  }
+  if (remaining.size === 0) return;
+  const activeKeySet = new Set(
+    keptAccounts.map((account) =>
+      mobileAccountSessionStorageKey(input.adapter, account.id),
+    ),
+  );
+  for (const key of [...remaining]) {
+    if (activeKeySet.has(key)) {
+      remaining.delete(key);
+      continue;
+    }
+    try {
+      await deleteCredentialFromStores(input.nativeBridge, key);
+      remaining.delete(key);
+    } catch {
+      // Retain orphaned key so a later account list mutation retries cleanup.
+    }
+  }
+  await writeOrphanedCredentialKeys(input, [...remaining]).catch(
+    () => undefined,
   );
 }
 

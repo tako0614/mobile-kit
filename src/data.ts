@@ -20,7 +20,7 @@ export function mobileNumber(
     typeof value === "number"
       ? value
       : options.acceptString && typeof value === "string"
-        ? Number.parseInt(value, 10)
+        ? parseDecimalString(value)
         : Number.NaN;
   if (!Number.isFinite(parsed)) return undefined;
   const number = options.integer ? Math.trunc(parsed) : parsed;
@@ -28,4 +28,10 @@ export function mobileNumber(
     return undefined;
   }
   return number;
+}
+
+function parseDecimalString(value: string): number {
+  const trimmed = value.trim();
+  if (!trimmed) return Number.NaN;
+  return Number(trimmed);
 }

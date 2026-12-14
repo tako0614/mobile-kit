@@ -502,6 +502,20 @@ function writeApsEntitlement(
       "",
     ].join("\n"),
   );
+  writeText(
+    appDir,
+    "src-tauri/gen/apple/App_iOS/Info.plist",
+    [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<plist version="1.0">',
+      "<dict>",
+      "  <key>TakosApnsEnvironment</key>",
+      `  <string>${environment}</string>`,
+      "</dict>",
+      "</plist>",
+      "",
+    ].join("\n"),
+  );
 }
 
 function seedAndroidReleaseProject(appDir: string) {
