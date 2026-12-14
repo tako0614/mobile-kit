@@ -149,3 +149,17 @@ test("parseOidcCallback rejects a response from another issuer (RFC 9207)", () =
     parseOidcCallback(`${callback}&iss=${encodeURIComponent("https://victim.example")}`, "s", "takos://oauth/callback", "https://accounts.example"),
   ).toThrow("issuer does not match");
 });
+
+test("parseOidcCallback rejects duplicate query parameters and control characters", () => {
+  for (const polluted of [
+    "takos://oauth/callback?code=c1&code=c2&state=s1",
+    "takos://oauth/callback?code=c1&state=s1&state=s2",
+    "takos://oauth/callback?code=c1&state=s1&iss=https://a.example&iss=https://b.example",
+    "takos://oauth/callback?error=access_denied&error=invalid_request&state=s1",
+  ]) {
+    expect(() => parseOidcCallback(polluted, "s1"), polluted).toThrow("duplicate");
+  }
+  expect(() =>
+    parseOidcCallback("takos://oauth/callback?code=c1&state=s1\n", "s1"),
+  ).toThrow("control characters");
+});

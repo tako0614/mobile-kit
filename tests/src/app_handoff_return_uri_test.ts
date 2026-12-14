@@ -218,3 +218,103 @@ test("parseTakosumiInstallHandoffUrl accepts HTTPS /install and takosumi://insta
     expect(parseTakosumiInstallHandoffUrl(rejected), rejected).toBeUndefined();
   }
 });
+
+test("parseTakosumiAppReturnUri rejects dangerous OS, browser, and self-loop schemes", () => {
+  for (const unsafe of [
+    "intent://connect#Intent;scheme=yurucommu;end",
+    "content://com.example.provider/data",
+    "mailto://user@example.com",
+    "tel://123456",
+    "sms://123456",
+    "itms-apps://apps.apple.com/app/id123",
+    "market://details?id=com.example",
+    "takosumi://connect",
+    "web+takosumi://install",
+    "ftp://example.com/connect",
+    "ws://example.com/connect",
+    "wss://example.com/connect",
+    "notesapp://connect\t",
+    "notesapp://connect\u001f",
+  ]) {
+    expect(parseTakosumiAppReturnUri(unsafe), unsafe).toBeUndefined();
+  }
+});
+
+test("createTakosumiAppHandoffUrl enforces secure baseUrl without credentials or fragments", () => {
+  expect(() =>
+    createTakosumiAppHandoffUrl({
+      baseUrl: "javascript://x/%0Aalert(1)//",
+      git: "https://github.com/acme/app.git",
+    }),
+  ).toThrow("must use https");
+  expect(() =>
+    createTakosumiAppHandoffUrl({
+      baseUrl: "http://evil.example/install",
+      git: "https://github.com/acme/app.git",
+    }),
+  ).toThrow("must use https");
+  expect(() =>
+    createTakosumiAppHandoffUrl({
+      baseUrl: "https://user:pass@app.takosumi.com/install",
+      git: "https://github.com/acme/app.git",
+    }),
+  ).toThrow("baseUrl is invalid");
+  expect(() =>
+    createTakosumiAppHandoffUrl({
+      baseUrl: "https://app.takosumi.com/install#frag",
+      git: "https://github.com/acme/app.git",
+    }),
+  ).toThrow("baseUrl is invalid");
+  expect(
+    new URL(
+      createTakosumiAppHandoffUrl({
+        baseUrl: "http://127.0.0.1:8787/install",
+        git: "https://github.com/acme/app.git",
+      }),
+    ).origin,
+  ).toBe("http://127.0.0.1:8787");
+});
+
+test("createTakosumiAppConnectHref rejects credentialed hostUrl and control-bearing metadata", () => {
+  const handoff = { product: "yurucommu", returnUri: "yurucommu://connect" };
+  expect(
+    createTakosumiAppConnectHref({
+      handoff,
+      hostUrl: "https://user:secret@commu.example",
+    }),
+  ).toBeUndefined();
+  expect(
+    createTakosumiAppConnectHref({
+      handoff,
+      hostUrl: "https://commu.example",
+      runId: "run_1\nforged",
+    }),
+  ).toBeUndefined();
+  expect(
+    createTakosumiAppConnectHref({
+      handoff,
+      hostUrl: "https://commu.example",
+      capsuleId: "cap_" + "a".repeat(300),
+    }),
+  ).toBeUndefined();
+  expect(
+    createTakosumiAppConnectHref({
+      handoff,
+      hostUrl: "https://commu.example",
+      setupTicket: "あ".repeat(480),
+    }),
+  ).toBeUndefined();
+  expect(() =>
+    createTakosumiAppHandoffUrl({
+      baseUrl: "https://app.takosumi.com/install",
+      git: "https://github.com/acme/app.git",
+      name: "あ".repeat(480),
+    }),
+  ).toThrow("too long");
+  expect(() =>
+    createTakosumiAppInstallScheme({
+      git: "https://github.com/acme/app.git",
+      name: "あ".repeat(480),
+    }),
+  ).toThrow("too long");
+});

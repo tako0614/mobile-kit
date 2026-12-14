@@ -1,12 +1,15 @@
 import { expect, test } from "bun:test";
 import {
+  constantTimeStringEqual,
   createHandoffNonce,
   createMobileConnectUrl,
   createMobileHostRouteUrl,
   createTakosumiHostCenterUrl,
   hostEndpoint,
+  isLoopbackHostUrl,
   normalizeHostCenterInstallUrl,
   normalizeHostUrl,
+  requireSecureWebUrl,
   TAKOSUMI_APP_HANDOFF_NONCE_PATTERN,
 } from "../../src/index.ts";
 
@@ -172,4 +175,50 @@ test("createTakosumiHostCenterUrl and createMobileConnectUrl carry handoff_nonce
   expect(connectHref).toBe(
     `yurucommu://connect?host_url=https%3A%2F%2Fcommu.example&product=yurucommu&handoff_nonce=${nonce}`,
   );
+});
+
+test("URL normalizers reject unsafe scheme-port confusion and embedded control characters", () => {
+  for (const unsafe of [
+    "javascript:1234",
+    "data:8080",
+    "file:80",
+    "mailto:80",
+    "intent:80",
+    "vbscript:80",
+  ]) {
+    expect(() => normalizeHostUrl(unsafe), unsafe).toThrow("must use http or https");
+    expect(() => normalizeHostCenterInstallUrl(unsafe), unsafe).toThrow(
+      "must use https",
+    );
+  }
+  for (const withControl of [
+    "https://exam\nple.com",
+    "https://host.example\t/path",
+    "https://host.example/\u001f",
+    "https://host.example/\u007f",
+  ]) {
+    expect(() => normalizeHostUrl(withControl), withControl).toThrow(
+      "control characters",
+    );
+    expect(() => requireSecureWebUrl(withControl, "Test URL"), withControl).toThrow(
+      "control characters",
+    );
+  }
+  expect(isLoopbackHostUrl("http://localhost:8787")).toBe(true);
+  expect(isLoopbackHostUrl("http://127.0.0.1:8787")).toBe(true);
+  expect(isLoopbackHostUrl("http://[::1]:8787")).toBe(true);
+  expect(isLoopbackHostUrl("https://app.localhost")).toBe(true);
+  expect(isLoopbackHostUrl("https://host.example")).toBe(false);
+  expect(isLoopbackHostUrl("http://192.168.1.1:8787")).toBe(false);
+  expect(constantTimeStringEqual("abc123", "abc123")).toBe(true);
+  expect(constantTimeStringEqual("abc123", "abc124")).toBe(false);
+  expect(constantTimeStringEqual("abc", "abcd")).toBe(false);
+  expect(() =>
+    createMobileConnectUrl({
+      scheme: "yurucommu",
+      hostUrl: "https://commu.example",
+      product: "yurucommu",
+      setupTicket: "あ".repeat(480),
+    }),
+  ).toThrow("too long");
 });

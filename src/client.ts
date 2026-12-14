@@ -7,6 +7,7 @@ import type {
   MobileConnectPayload,
   MobileCustomSignIn,
   MobileProductAdapter,
+  MobileProductKind,
   MobileKnownHost,
   MobilePushNotification,
   MobilePushNotificationEventKind,
@@ -23,6 +24,8 @@ import {
   completeMobileOidcSignIn,
   ensureFreshMobileSession,
   isOidcCallbackPayload,
+  isOidcCallbackPayloadForAdapter,
+  matchesPendingMobileAuthRedirect,
   MobileSessionRefreshError,
   mobileAuthRequestStorageKey,
   refreshMobileSession,
@@ -40,7 +43,10 @@ import {
 } from "./accounts.ts";
 import { deleteCredentialFromStores } from "./credential-store.ts";
 import { discoverHost } from "./discovery.ts";
-import { parseMobileConnectInput, parseMobileRouteInput } from "./handoff.ts";
+import {
+  parseMobileConnectInputWithOptions,
+  parseMobileRouteInput,
+} from "./handoff.ts";
 import {
   clearMobileKnownHosts,
   loadMobileKnownHosts,
@@ -54,9 +60,14 @@ import {
   createMobileReturnUri,
   type FirstRunAction,
 } from "./shell.ts";
-import { isMobileAbortError, mobileErrorMessage } from "./error.ts";
+import {
+  isMobileAbortError,
+  isRetryableMobileError,
+  mobileErrorMessage,
+} from "./error.ts";
 import { parseTakosumiAppHandoffNonce } from "./contract/app-handoff.ts";
 import {
+  constantTimeStringEqual,
   createHandoffNonce,
   normalizeHostUrl,
   openMobileHostRoute,
@@ -86,8 +97,10 @@ export interface MobileClientState<Home = unknown> {
   readonly addingAccount: boolean;
   readonly status: string;
   readonly discovery?: HostDiscovery;
-  /** A validated URL whose discovery failed without an outstanding handoff. */
+  /** A validated URL whose discovery failed transiently and can be retried. */
   readonly connectionRetryHost?: string;
+  /** The most recent host connection/discovery failure message, if any. */
+  readonly connectionError?: string;
   readonly pendingRoute?: MobileRoutePayload;
   readonly session?: MobileSession;
   readonly lockedSession?: MobileSession;
@@ -279,6 +292,14 @@ export function createMobileClientController<Home = unknown>(
     pushLoading: false,
   };
   let pendingHandoffNonce: PendingHandoffNonceRecord | undefined;
+  let pendingRetryHandoff:
+    | {
+        readonly hostUrl: string;
+        readonly handoffNonce?: string;
+        readonly setupTicket?: string;
+        readonly product?: MobileProductKind;
+      }
+    | undefined;
   let launchPayloadUnlisten: (() => void | Promise<void>) | undefined;
   let launchPayloadRemoval: Promise<void> | undefined;
   // A native registration can outlive stop() before returning its removal
@@ -316,7 +337,34 @@ export function createMobileClientController<Home = unknown>(
     }
   }
 
-  async function clearPendingHandoffNonce() {
+  async function clearPendingHandoffNonce(expectedNonce?: string) {
+    if (expectedNonce !== undefined) {
+      if (
+        pendingHandoffNonce &&
+        !constantTimeStringEqual(pendingHandoffNonce.nonce, expectedNonce)
+      ) {
+        return;
+      }
+      if (!pendingHandoffNonce) {
+        try {
+          const raw = await options.nativeBridge.storage?.get(
+            handoffNonceStorageKey,
+          );
+          if (raw) {
+            const parsed = JSON.parse(raw) as Record<string, unknown>;
+            const storedNonce = parseTakosumiAppHandoffNonce(parsed.nonce);
+            if (
+              storedNonce &&
+              !constantTimeStringEqual(storedNonce, expectedNonce)
+            ) {
+              return;
+            }
+          }
+        } catch {
+          // Proceed with clearing corrupt persisted record.
+        }
+      }
+    }
     pendingHandoffNonce = undefined;
     try {
       await options.nativeBridge.storage?.delete(handoffNonceStorageKey);
@@ -368,7 +416,7 @@ export function createMobileClientController<Home = unknown>(
     const pending = await loadPendingHandoffNonce();
     if (!pending) return false;
     if (!constantTimeStringEqual(pending.nonce, candidate)) return false;
-    await clearPendingHandoffNonce();
+    await clearPendingHandoffNonce(pending.nonce);
     return true;
   }
 
@@ -396,6 +444,8 @@ export function createMobileClientController<Home = unknown>(
     if (epoch !== sessionLifecycleEpoch) return;
     publish({
       ...accountListState(list),
+      connectionRetryHost: undefined,
+      connectionError: undefined,
       session: undefined,
       lockedSession: undefined,
       unlockLoading: false,
@@ -485,6 +535,8 @@ export function createMobileClientController<Home = unknown>(
           }
         : {}),
       addingAccount: false,
+      connectionRetryHost: undefined,
+      connectionError: undefined,
       lockedSession: undefined,
       unlockLoading: false,
       lastPushNotification: undefined,
@@ -1059,22 +1111,48 @@ export function createMobileClientController<Home = unknown>(
   async function connectToInput(
     input: string,
     preservePendingRoute = false,
+    parseOptions: { readonly expectedScheme?: string } = {},
+    updateConnectInputFromHost = false,
   ): Promise<"discovered" | "already-connected" | "failed" | "superseded"> {
     const connectEpoch = ++connectionEpoch;
     connectionAbortController?.abort();
     const abortController = new AbortController();
     connectionAbortController = abortController;
+    const previousRetryHandoff = pendingRetryHandoff;
+    pendingRetryHandoff = undefined;
     publish({
       status: copy.checkingStatus,
       connectPayload: undefined,
       roundtripVerified: false,
       discovery: undefined,
       connectionRetryHost: undefined,
+      connectionError: undefined,
       ...(preservePendingRoute ? {} : { pendingRoute: undefined }),
     });
     let retryHost: string | undefined;
+    let retryHandoffNonce: string | undefined;
+    let retrySetupTicket: string | undefined;
+    let retryProduct: MobileProductKind | undefined;
     try {
-      const payload = parseMobileConnectInput(input);
+      const payload = parseMobileConnectInputWithOptions(input, parseOptions);
+      const matchingRetry =
+        previousRetryHandoff &&
+        previousRetryHandoff.hostUrl === payload.hostUrl
+          ? previousRetryHandoff
+          : undefined;
+      const effectiveHandoffNonce =
+        payload.handoffNonce ?? matchingRetry?.handoffNonce;
+      const effectiveSetupTicket =
+        payload.setupTicket ?? matchingRetry?.setupTicket;
+      const effectiveProduct = payload.product ?? matchingRetry?.product;
+      const effectivePayload: MobileConnectPayload = {
+        hostUrl: payload.hostUrl,
+        product: effectiveProduct,
+        setupTicket: effectiveSetupTicket,
+        ...(effectiveHandoffNonce
+          ? { handoffNonce: effectiveHandoffNonce }
+          : {}),
+      };
       const acceptedProducts = options.adapter.acceptAnyConnectProduct
         ? undefined
         : new Set(
@@ -1083,34 +1161,41 @@ export function createMobileClientController<Home = unknown>(
             ],
           );
       if (
-        payload.product &&
+        effectivePayload.product &&
         acceptedProducts &&
-        !acceptedProducts.has(payload.product)
+        !acceptedProducts.has(effectivePayload.product)
       ) {
         throw new Error("Mobile connect payload product mismatch.");
+      }
+      if (updateConnectInputFromHost) {
+        publish({ connectInput: effectivePayload.hostUrl });
       }
       const connected = state.session ?? state.lockedSession;
       if (
         connected &&
         !state.addingAccount &&
-        normalizeHostUrl(connected.hostUrl) === payload.hostUrl
+        normalizeHostUrl(connected.hostUrl) === effectivePayload.hostUrl
       ) {
-        if (payload.handoffNonce) {
-          await consumeMatchingHandoffNonce(payload.handoffNonce);
+        if (effectivePayload.handoffNonce) {
+          await consumeMatchingHandoffNonce(effectivePayload.handoffNonce);
         }
         // A connect link for the host already in use just opens the app: there
         // is nothing to sign in to or switch, so no "another host" prompt.
         publish({
           status: copy.alreadyConnectedStatus,
           roundtripVerified: false,
+          connectionError: undefined,
         });
         return "already-connected";
       }
-      if (!preservePendingRoute && !payload.setupTicket) {
-        retryHost = payload.hostUrl;
+      if (!preservePendingRoute) {
+        retryHost = effectivePayload.hostUrl;
+        retryHandoffNonce = effectivePayload.handoffNonce;
+        retrySetupTicket = effectivePayload.setupTicket;
+        retryProduct = effectivePayload.product;
       }
       const discovery = await discoverHost({
-        hostUrl: payload.hostUrl,
+        hostUrl: effectivePayload.hostUrl,
         expectedProduct:
           options.adapter.strictDiscoveryProduct === false
             ? undefined
@@ -1124,14 +1209,15 @@ export function createMobileClientController<Home = unknown>(
         options.adapter.requiredHostCapabilities,
       );
       const roundtripVerified = await consumeMatchingHandoffNonce(
-        payload.handoffNonce,
+        effectivePayload.handoffNonce,
       );
       if (connectEpoch !== connectionEpoch) return "superseded";
       publish({
-        connectPayload: payload,
+        connectPayload: effectivePayload,
         roundtripVerified,
         discovery,
-        status: payload.setupTicket
+        connectionError: undefined,
+        status: effectivePayload.setupTicket
           ? `${copy.discoveredStatus} Unverified setup reference received.`
           : roundtripVerified
             ? copy.roundtripVerifiedStatus
@@ -1146,10 +1232,25 @@ export function createMobileClientController<Home = unknown>(
       ) {
         return "superseded";
       }
+      const canRetry = Boolean(retryHost) && isRetryableMobileError(error);
+      if (
+        canRetry &&
+        retryHost &&
+        (retryHandoffNonce || retrySetupTicket || retryProduct)
+      ) {
+        pendingRetryHandoff = {
+          hostUrl: retryHost,
+          ...(retryHandoffNonce ? { handoffNonce: retryHandoffNonce } : {}),
+          ...(retrySetupTicket ? { setupTicket: retrySetupTicket } : {}),
+          ...(retryProduct ? { product: retryProduct } : {}),
+        };
+      }
+      const errorMessage = mobileErrorMessage(error, "Host connection failed.");
       publish({
         connectPayload: undefined,
-        connectionRetryHost: retryHost,
-        status: mobileErrorMessage(error, "Host connection failed."),
+        connectionRetryHost: canRetry ? retryHost : undefined,
+        connectionError: errorMessage,
+        status: errorMessage,
       });
       return "failed";
     } finally {
@@ -1164,6 +1265,7 @@ export function createMobileClientController<Home = unknown>(
     currentSession: MobileSession | undefined,
   ) {
     const currentPushRegistration = state.pushRegistration;
+    pendingRetryHandoff = undefined;
     connectionEpoch += 1;
     connectionAbortController?.abort();
     connectionAbortController = undefined;
@@ -1172,6 +1274,8 @@ export function createMobileClientController<Home = unknown>(
       connectPayload: undefined,
       roundtripVerified: false,
       discovery: undefined,
+      connectionRetryHost: undefined,
+      connectionError: undefined,
       pendingRoute: undefined,
       session: undefined,
       lockedSession: undefined,
@@ -1249,7 +1353,15 @@ export function createMobileClientController<Home = unknown>(
       };
     },
     setConnectInput(input) {
-      publish({ connectInput: input, connectionRetryHost: undefined });
+      pendingRetryHandoff = undefined;
+      connectionEpoch += 1;
+      connectionAbortController?.abort();
+      connectionAbortController = undefined;
+      publish({
+        connectInput: input,
+        connectionRetryHost: undefined,
+        connectionError: undefined,
+      });
     },
     setHostCenterOriginOverride(origin) {
       publish({ hostCenterOriginOverride: origin });
@@ -1357,6 +1469,7 @@ export function createMobileClientController<Home = unknown>(
     },
     stop() {
       startLifecycleEpoch += 1;
+      pendingRetryHandoff = undefined;
       connectionEpoch += 1;
       connectionAbortController?.abort();
       connectionAbortController = undefined;
@@ -1383,7 +1496,15 @@ export function createMobileClientController<Home = unknown>(
       }
     },
     async handleLaunchPayload(payload) {
-      if (isOidcCallbackPayload(payload)) {
+      if (
+        isOidcCallbackPayloadForAdapter(payload, options.adapter) ||
+        (isOidcCallbackPayload(payload) &&
+          (await matchesPendingMobileAuthRedirect({
+            adapter: options.adapter,
+            nativeBridge: options.nativeBridge,
+            callbackUrl: payload,
+          })))
+      ) {
         await controller.completeSignIn(payload);
         return;
       }
@@ -1399,8 +1520,12 @@ export function createMobileClientController<Home = unknown>(
         });
         return;
       }
-      controller.setConnectInput(payload);
-      await controller.connectWithInput(payload);
+      await connectToInput(
+        payload,
+        false,
+        { expectedScheme: options.adapter.mobileScheme },
+        true,
+      );
     },
     async connect() {
       await controller.connectWithInput(state.connectInput);
@@ -1409,7 +1534,11 @@ export function createMobileClientController<Home = unknown>(
       await connectToInput(input);
     },
     async connectKnownHost(hostUrl) {
+      const preservedRetry = pendingRetryHandoff;
       controller.setConnectInput(hostUrl);
+      if (preservedRetry && preservedRetry.hostUrl === hostUrl) {
+        pendingRetryHandoff = preservedRetry;
+      }
       await connectToInput(hostUrl);
     },
     async forgetKnownHost(hostUrl) {
@@ -1443,7 +1572,7 @@ export function createMobileClientController<Home = unknown>(
       try {
         await openSystem(href);
       } catch (error) {
-        await clearPendingHandoffNonce();
+        await clearPendingHandoffNonce(handoffNonce);
         throw error;
       }
     },
@@ -1773,6 +1902,8 @@ export function createMobileClientController<Home = unknown>(
         addingAccount: false,
         discovery: undefined,
         connectPayload: undefined,
+        connectionRetryHost: undefined,
+        connectionError: undefined,
         roundtripVerified: false,
         home: undefined,
         homeStatus: "",
@@ -1786,6 +1917,7 @@ export function createMobileClientController<Home = unknown>(
       await activateSession(target, copy.accountSwitchedStatus, switchEpoch);
     },
     addAccount() {
+      pendingRetryHandoff = undefined;
       connectionEpoch += 1;
       connectionAbortController?.abort();
       connectionAbortController = undefined;
@@ -1793,12 +1925,15 @@ export function createMobileClientController<Home = unknown>(
         addingAccount: true,
         discovery: undefined,
         connectPayload: undefined,
+        connectionRetryHost: undefined,
+        connectionError: undefined,
         roundtripVerified: false,
         connectInput: "",
         status: copy.addAccountStatus,
       });
     },
     cancelAddAccount() {
+      pendingRetryHandoff = undefined;
       connectionEpoch += 1;
       connectionAbortController?.abort();
       connectionAbortController = undefined;
@@ -1806,6 +1941,8 @@ export function createMobileClientController<Home = unknown>(
         addingAccount: false,
         discovery: undefined,
         connectPayload: undefined,
+        connectionRetryHost: undefined,
+        connectionError: undefined,
         roundtripVerified: false,
         // A route that was waiting for this host is dropped with it, so it
         // does not open later when that host is chosen for another reason.
@@ -1825,12 +1962,23 @@ export function createMobileClientController<Home = unknown>(
         return {};
       }
       if (actionId === "qr" && options.nativeBridge.scanConnectionPayload) {
-        const payload = await options.nativeBridge.scanConnectionPayload();
-        if (payload) {
-          controller.setConnectInput(payload);
-          await controller.connectWithInput(payload);
-          return {};
+        const scanEpoch = connectionEpoch;
+        try {
+          const payload = await options.nativeBridge.scanConnectionPayload();
+          if (scanEpoch !== connectionEpoch) return {};
+          if (payload) {
+            controller.setConnectInput(payload);
+            await controller.connectWithInput(payload);
+            return {};
+          }
+        } catch (error) {
+          if (scanEpoch !== connectionEpoch) return {};
+          publish({
+            status: mobileErrorMessage(error, copy.qrFallbackStatus),
+          });
+          return { focusInput: true };
         }
+        if (scanEpoch !== connectionEpoch) return {};
       }
       publish({
         status:
@@ -2025,15 +2173,6 @@ function createClientCopy(
       options.copy?.roundtripVerifiedStatus ??
       "Takosumi から接続先を受け取りました。",
   };
-}
-
-function constantTimeStringEqual(left: string, right: string): boolean {
-  if (left.length !== right.length) return false;
-  let diff = 0;
-  for (let i = 0; i < left.length; i += 1) {
-    diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
-  }
-  return diff === 0;
 }
 
 function shouldLockRestoredSession(

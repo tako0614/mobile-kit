@@ -6,6 +6,7 @@ import {
   createBrowserNativeBridge,
   ensureFreshMobileSession,
   isOidcCallbackPayload,
+  isOidcCallbackPayloadForAdapter,
   loadMobileAccounts,
   loadMobileSession,
   mobileAccountSessionStorageKey,
@@ -665,11 +666,62 @@ test("expired host sessions without refresh tokens require sign-in again", async
   ).rejects.toThrow("Mobile session has no refresh token.");
 });
 
-test("isOidcCallbackPayload detects callback payloads", () => {
+test("isOidcCallbackPayload and isOidcCallbackPayloadForAdapter detect callback payloads", () => {
   expect(isOidcCallbackPayload("takos://oauth/callback?code=c&state=s")).toBe(
     true,
   );
+  expect(
+    [
+      "https://host.example",
+      "takos://connect?host_url=https%3A%2F%2Fhost.example&error=fake",
+      "takos://open?path=%2Fjoin&code=invite",
+      "takos://oauth/callback?code=c&state=s",
+    ].filter(isOidcCallbackPayload),
+  ).toEqual(["takos://oauth/callback?code=c&state=s"]);
+  expect(
+    isOidcCallbackPayloadForAdapter(
+      "takos://oauth/callback?code=c&state=s",
+      adapter,
+    ),
+  ).toBe(true);
   expect(isOidcCallbackPayload("https://host.example")).toBe(false);
+  expect(
+    isOidcCallbackPayloadForAdapter(
+      "takos://connect?host_url=https%3A%2F%2Fhost.example&error=fake",
+      adapter,
+    ),
+  ).toBe(false);
+  expect(
+    isOidcCallbackPayloadForAdapter(
+      "takos://open?path=%2Fjoin&code=invite",
+      adapter,
+    ),
+  ).toBe(false);
+  expect(
+    isOidcCallbackPayloadForAdapter(
+      "yurucommu://oauth/callback?code=c&state=s",
+      adapter,
+    ),
+  ).toBe(false);
+  expect(
+    isOidcCallbackPayloadForAdapter(
+      "takos://oauth/callback?code=c&state=s\n",
+      adapter,
+    ),
+  ).toBe(false);
+  expect(
+    isOidcCallbackPayloadForAdapter(
+      "takos://oauth/return?code=c&state=s",
+      adapter,
+      "oauth/return",
+    ),
+  ).toBe(true);
+  expect(
+    isOidcCallbackPayloadForAdapter(
+      "takos://oauth/return?code=c&state=s",
+      adapter,
+    ),
+  ).toBe(false);
 });
 
 function oidcFetch(): FetchLike {

@@ -145,9 +145,18 @@ export {
   type MobileClientState,
 } from "./client.ts";
 export {
+  MAX_MOBILE_CONNECT_INPUT_LENGTH,
   parseMobileConnectInput,
+  parseMobileConnectInputWithOptions,
   parseMobileProductKind,
   parseMobileRouteInput,
+  parseTakosumiConnectCallback,
+  verifyTakosumiHandoffNonce,
+  type ParseMobileConnectInputOptions,
+  type ParseTakosumiConnectCallbackInput,
+  type TakosumiHandoffNonceStatus,
+  type VerifiedTakosumiConnectCallback,
+  type VerifyTakosumiHandoffNonceInput,
 } from "./handoff.ts";
 export {
   assertSafeMobileRoutePath,
@@ -203,7 +212,9 @@ export {
   completeMobileOidcSignIn,
   ensureFreshMobileSession,
   isOidcCallbackPayload,
+  isOidcCallbackPayloadForAdapter,
   loadMobileSession,
+  matchesPendingMobileAuthRedirect,
   MobileSessionRefreshError,
   mobileAuthRequestStorageKey,
   mobileSessionStorageKey,
@@ -222,14 +233,17 @@ export {
   type SignInWithMobilePasswordInput,
 } from "./auth.ts";
 export {
+  constantTimeStringEqual,
   createHandoffNonce,
   createMobileConnectUrl,
   createMobileHostRouteUrl,
   openMobileHostRoute,
   createTakosumiHostCenterUrl,
   hostEndpoint,
+  isLoopbackHostUrl,
   normalizeHostCenterInstallUrl,
   normalizeHostUrl,
+  requireSecureWebUrl,
 } from "./url.ts";
 export {
   appendUniqueMobileItemsByKey,
@@ -251,7 +265,14 @@ export {
   mobileRecord,
   type MobileNumberOptions,
 } from "./data.ts";
-export { isMobileAbortError, mobileErrorMessage } from "./error.ts";
+export {
+  classifyMobileError,
+  isMobileAbortError,
+  isRetryableMobileError,
+  mobileErrorMessage,
+  type MobileErrorClassification,
+  type MobileErrorKind,
+} from "./error.ts";
 export {
   confirmMobileAction,
   type ConfirmMobileActionInput,

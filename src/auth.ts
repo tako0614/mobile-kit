@@ -535,12 +535,92 @@ export async function clearMobileCredentials(input: {
 }
 
 export function isOidcCallbackPayload(payload: string): boolean {
+  if (/[\u0000-\u001f\u007f]/u.test(payload)) return false;
   try {
     const url = new URL(payload);
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
+      // Never route connect or route deep links into OIDC completion even if
+      // an untrusted sender appends `code=` or `error=`.
+      if (
+        url.hostname === "connect" ||
+        url.hostname === "open" ||
+        url.hostname === "route"
+      ) {
+        return false;
+      }
+    }
     return url.searchParams.has("code") || url.searchParams.has("error");
   } catch {
     return false;
   }
+}
+
+export function isOidcCallbackPayloadForAdapter(
+  payload: string,
+  adapter: Pick<MobileProductAdapter, "mobileScheme">,
+  redirectPath = "oauth/callback",
+): boolean {
+  if (!isOidcCallbackPayload(payload)) return false;
+  try {
+    const url = new URL(payload);
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
+      const normalizedPath = redirectPath.replace(/^\/+/, "") || "oauth/callback";
+      const expected = new URL(
+        `${adapter.mobileScheme.toLowerCase()}://${normalizedPath}`,
+      );
+      if (!sameOidcRedirectTarget(url, expected)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function matchesPendingMobileAuthRedirect(input: {
+  readonly adapter: MobileProductAdapter;
+  readonly nativeBridge: NativeBridge;
+  readonly callbackUrl: string;
+}): Promise<boolean> {
+  if (!isOidcCallbackPayload(input.callbackUrl)) return false;
+  let actual: URL;
+  try {
+    actual = new URL(input.callbackUrl);
+  } catch {
+    return false;
+  }
+  if (
+    actual.protocol !== "https:" &&
+    actual.protocol !== "http:" &&
+    actual.protocol !== `${input.adapter.mobileScheme.toLowerCase()}:`
+  ) {
+    return false;
+  }
+  try {
+    const key = mobileAuthRequestStorageKey(input.adapter);
+    const { raw } = await readCredential(input.nativeBridge, key);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Partial<MobileAuthRequest>;
+    if (
+      parsed.product !== input.adapter.product ||
+      typeof parsed.redirectUri !== "string"
+    ) {
+      return false;
+    }
+    return sameOidcRedirectTarget(actual, new URL(parsed.redirectUri));
+  } catch {
+    return false;
+  }
+}
+
+function sameOidcRedirectTarget(actual: URL, expected: URL): boolean {
+  if (actual.username || actual.password) return false;
+  if (actual.protocol !== expected.protocol) return false;
+  if (actual.hostname !== expected.hostname) return false;
+  if (actual.port !== expected.port) return false;
+  const trimSlash = (pathname: string) => pathname.replace(/\/+$/, "");
+  return trimSlash(actual.pathname) === trimSlash(expected.pathname);
 }
 
 function createMobileSession(input: {

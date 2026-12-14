@@ -7,7 +7,12 @@ import type {
   OidcTokenResponse,
   PkcePair,
 } from "./types.ts";
-import { hostEndpoint, normalizeHostUrl, requireSecureWebUrl } from "./url.ts";
+import {
+  constantTimeStringEqual,
+  hostEndpoint,
+  normalizeHostUrl,
+  requireSecureWebUrl,
+} from "./url.ts";
 import { decodeWire, type WireDecoder } from "./wire.ts";
 
 /**
@@ -169,6 +174,9 @@ export function parseOidcCallback(
   expectedIssuer?: string,
   requireIssuer = false,
 ): OidcCallbackResult {
+  if (/[\u0000-\u001f\u007f]/u.test(callbackUrl)) {
+    throw new Error("OIDC callback URL must not contain control characters.");
+  }
   const url = new URL(callbackUrl);
   if (
     expectedRedirectUri &&
@@ -180,6 +188,11 @@ export function parseOidcCallback(
   }
   if (url.hash) {
     throw new Error("OIDC callback URL must not include a fragment.");
+  }
+  for (const key of ["iss", "error", "code", "state"] as const) {
+    if (url.searchParams.getAll(key).length > 1) {
+      throw new Error(`OIDC callback contains duplicate ${key} parameters.`);
+    }
   }
   // RFC 9207: when the server names the issuer of the response, it must be
   // the issuer this sign-in started with.
@@ -204,7 +217,9 @@ export function parseOidcCallback(
   const state = url.searchParams.get("state");
   if (!code) throw new Error("OIDC callback is missing code.");
   if (!state) throw new Error("OIDC callback is missing state.");
-  if (state !== expectedState) throw new Error("OIDC callback state mismatch.");
+  if (!constantTimeStringEqual(state, expectedState)) {
+    throw new Error("OIDC callback state mismatch.");
+  }
   return { code, state };
 }
 
