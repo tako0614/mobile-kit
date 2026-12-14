@@ -39,9 +39,8 @@ export async function shareMobileUrl(
     });
     return;
   }
-  const browserWriteText = navigatorRef?.clipboard?.writeText;
-  if (browserWriteText) {
-    await browserWriteText(input.url);
+  if (navigatorRef?.clipboard?.writeText) {
+    await navigatorRef.clipboard.writeText(input.url);
     return;
   }
   throw new Error(input.unavailableMessage ?? "Sharing is unavailable.");

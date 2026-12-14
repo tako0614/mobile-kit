@@ -995,6 +995,7 @@ test("handleLaunchPayload refuses spoofed schemes/actions, keeps connectInput cl
 });
 
 test("failing openHostCenter does not clear a newer concurrent handoff nonce", async () => {
+  const firstOpenStarted = deferred<void>();
   const firstOpen = deferred<void>();
   const systemOpened: string[] = [];
   let call = 0;
@@ -1004,7 +1005,10 @@ test("failing openHostCenter does not clear a newer concurrent handoff nonce", a
     async openSystemUrl(url) {
       systemOpened.push(url);
       call += 1;
-      if (call === 1) await firstOpen.promise;
+      if (call === 1) {
+        firstOpenStarted.resolve();
+        await firstOpen.promise;
+      }
     },
   };
   const controller = createMobileClientController({
@@ -1014,6 +1018,7 @@ test("failing openHostCenter does not clear a newer concurrent handoff nonce", a
   });
 
   const pendingFirst = controller.openHostCenter();
+  await firstOpenStarted.promise;
   await controller.openHostCenter();
   const secondNonce = new URL(systemOpened[1]!).searchParams.get("handoff_nonce")!;
   firstOpen.reject(new Error("opener cancelled"));

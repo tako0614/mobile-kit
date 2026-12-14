@@ -2,6 +2,14 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
+import {
+  findAppleAppInfoPlists,
+  readRootApsEnvironmentStrict,
+  readRootPlistStringStrict,
+  TAKOS_APNS_ENVIRONMENT_PLIST_KEY,
+  upsertRootApsEnvironmentStrict,
+  upsertRootPlistStringStrict,
+} from "./apple-entitlements.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 const appDir = path.resolve(args.appDir ?? process.cwd());
@@ -88,7 +96,8 @@ async function applyApplePushEntitlement() {
     return;
   }
 
-  const entitlementFiles = (await collectFiles(appleDir)).filter((filePath) =>
+  const appleFiles = await collectFiles(appleDir);
+  const entitlementFiles = appleFiles.filter((filePath) =>
     filePath.endsWith(".entitlements"),
   );
   if (entitlementFiles.length === 0) {
@@ -99,8 +108,62 @@ async function applyApplePushEntitlement() {
   }
 
   for (const filePath of entitlementFiles) {
-    const updated = upsertApsEnvironment(readText(filePath), appleEnvironment);
-    writeIfChanged(filePath, updated, "iOS aps-environment entitlement");
+    const result = upsertRootApsEnvironmentStrict(
+      readText(filePath),
+      appleEnvironment,
+    );
+    if (!result.ok) {
+      fail(
+        `iOS aps-environment entitlement is invalid in ${relative(filePath)}: ${result.error}`,
+      );
+      continue;
+    }
+    const readback = readRootApsEnvironmentStrict(result.xml);
+    if (!readback.ok || readback.value !== appleEnvironment) {
+      fail(
+        `iOS aps-environment readback verification failed for ${relative(filePath)}`,
+      );
+      continue;
+    }
+    writeIfChanged(filePath, result.xml, "iOS aps-environment entitlement");
+  }
+
+  // App Store downloads strip embedded.mobileprovision (Apple TN3125), so sync
+  // the matching build-time Info.plist key alongside the signed entitlement.
+  const infoPlists = findAppleAppInfoPlists(appleFiles, appleDir);
+  if (infoPlists.length === 0) {
+    warn(
+      `no iOS app Info.plist found under src-tauri/gen/apple to sync ${TAKOS_APNS_ENVIRONMENT_PLIST_KEY}; rerun after tauri ios init`,
+    );
+    return;
+  }
+  for (const filePath of infoPlists) {
+    const result = upsertRootPlistStringStrict(
+      readText(filePath),
+      TAKOS_APNS_ENVIRONMENT_PLIST_KEY,
+      appleEnvironment,
+    );
+    if (!result.ok) {
+      fail(
+        `iOS Info.plist ${TAKOS_APNS_ENVIRONMENT_PLIST_KEY} is invalid in ${relative(filePath)}: ${result.error}`,
+      );
+      continue;
+    }
+    const readback = readRootPlistStringStrict(
+      result.xml,
+      TAKOS_APNS_ENVIRONMENT_PLIST_KEY,
+    );
+    if (!readback.ok || readback.value !== appleEnvironment) {
+      fail(
+        `iOS Info.plist ${TAKOS_APNS_ENVIRONMENT_PLIST_KEY} readback verification failed for ${relative(filePath)}`,
+      );
+      continue;
+    }
+    writeIfChanged(
+      filePath,
+      result.xml,
+      `iOS Info.plist ${TAKOS_APNS_ENVIRONMENT_PLIST_KEY}`,
+    );
   }
 }
 
@@ -171,8 +234,26 @@ async function applyAndroidFirebaseWiring() {
 }
 
 function patchSettingsGradle(text) {
-  if (/pluginManagement\s*\{[\s\S]*?\bgoogle\s*\(\s*\)/.test(text)) {
-    return text;
+  const pluginBlock = findTopLevelBlock(text, "pluginManagement");
+  if (pluginBlock) {
+    const inner = text.slice(pluginBlock.openBrace + 1, pluginBlock.closeBrace);
+    if (/\bgoogle\s*\(\s*\)/.test(stripGradleCommentsAndStrings(inner))) {
+      return text;
+    }
+    const repoBlock = findTopLevelBlock(inner, "repositories");
+    if (repoBlock) {
+      const insertAt = pluginBlock.openBrace + 1 + repoBlock.openBrace + 1;
+      return insertLineIntoBlock(text, insertAt, "        google()");
+    }
+    const repositories = [
+      "    repositories {",
+      "        google()",
+      "        mavenCentral()",
+      "        gradlePluginPortal()",
+      "    }",
+    ].join("\n");
+    const insertAt = pluginBlock.openBrace + 1;
+    return insertLineIntoBlock(text, insertAt, repositories);
   }
   const repositories = [
     "    repositories {",
@@ -181,43 +262,32 @@ function patchSettingsGradle(text) {
     "        gradlePluginPortal()",
     "    }",
   ].join("\n");
-  if (/pluginManagement\s*\{/.test(text)) {
-    return text.replace(
-      /pluginManagement\s*\{/,
-      (match) => `${match}\n${repositories}`,
-    );
-  }
   return `pluginManagement {\n${repositories}\n}\n\n${text}`;
-}
-
-function upsertApsEnvironment(xml, environment) {
-  if (xml.includes("<key>aps-environment</key>")) {
-    return xml.replace(
-      /(<key>aps-environment<\/key>\s*<string>)([^<]*)(<\/string>)/,
-      `$1${environment}$3`,
-    );
-  }
-  // XcodeGen serializes an empty entitlement dictionary as <dict/>. Expand
-  // only an empty root dictionary, leaving nested dictionaries untouched.
-  const expanded = xml.replace(
-    /(<plist\b[^>]*>\s*)<dict\s*\/>(\s*<\/plist>)/,
-    "$1<dict>\n</dict>$2",
-  );
-  return expanded.replace(
-    /<\/dict>/,
-    `\t<key>aps-environment</key>\n\t<string>${environment}</string>\n</dict>`,
-  );
 }
 
 function patchProjectGradle(text, kotlinDsl) {
   const pluginLine = kotlinDsl
     ? '    id("com.google.gms.google-services") version "4.5.0" apply false'
     : "    id 'com.google.gms.google-services' version '4.5.0' apply false";
-  const current = text.replace(
-    /(id\(?["']com\.google\.gms\.google-services["']\)?\s+version\s+["'])[^"']+(["']\s+apply\s+false)/,
-    (_, prefix, suffix) => `${prefix}4.5.0${suffix}`,
-  );
-  return ensurePluginsLine(current, pluginLine);
+  const block = findTopLevelBlock(text, "plugins");
+  if (block) {
+    const inner = text.slice(block.openBrace + 1, block.closeBrace);
+    const activeInner = stripGradleComments(inner);
+    const hasActivePlugin =
+      /\bid\s*(?:\(\s*["']com\.google\.gms\.google-services["']\s*\)|["']com\.google\.gms\.google-services["'])/.test(
+        activeInner,
+      );
+    if (hasActivePlugin) {
+      const updatedInner = replaceInUncommentedGradle(
+        inner,
+        /(id\s*\(?\s*["']com\.google\.gms\.google-services["']\s*\)?\s+version\s+["'])[0-9A-Za-z._+-]+(["']\s+apply\s+false)/g,
+        (_, prefix, suffix) => `${prefix}4.5.0${suffix}`,
+      );
+      return `${text.slice(0, block.openBrace + 1)}${updatedInner}${text.slice(block.closeBrace)}`;
+    }
+    return insertLineIntoBlock(text, block.openBrace + 1, pluginLine);
+  }
+  return `plugins {\n${pluginLine}\n}\n\n${text}`;
 }
 
 function patchAppGradle(text, kotlinDsl) {
@@ -227,48 +297,278 @@ function patchAppGradle(text, kotlinDsl) {
     ? 'if (file("google-services.json").exists()) {\n    apply(plugin = "com.google.gms.google-services")\n}'
     : "if (file('google-services.json').exists()) {\n    apply plugin: 'com.google.gms.google-services'\n}";
   const bomLine = kotlinDsl
-    ? '    implementation(platform("com.google.firebase:firebase-bom:34.15.0"))'
-    : "    implementation platform('com.google.firebase:firebase-bom:34.15.0')";
+    ? '    implementation(platform("com.google.firebase:firebase-bom:34.19.0"))'
+    : "    implementation platform('com.google.firebase:firebase-bom:34.19.0')";
   const messagingLine = kotlinDsl
     ? '    implementation("com.google.firebase:firebase-messaging")'
     : "    implementation 'com.google.firebase:firebase-messaging'";
   const installationsLine = kotlinDsl
     ? '    implementation("com.google.firebase:firebase-installations")'
     : "    implementation 'com.google.firebase:firebase-installations'";
-  const migrated = text.replace(
-    /^[ \t]*id\s*(?:\(\s*["']com\.google\.gms\.google-services["']\s*\)|["']com\.google\.gms\.google-services["'])[ \t]*(?:\/\/[^\n]*)?$/gm,
-    "",
-  );
-  const current = migrated.replace(
-    /(com\.google\.firebase:firebase-bom:)[^"']+/g,
-    (_, prefix) => `${prefix}34.15.0`,
-  );
+  const migrated = removeLegacyGoogleServicesPluginDeclaration(text);
+  const current = updateBomVersionInDependenciesBlock(migrated, "34.19.0");
   const dependencies = ensureDependenciesLine(
     ensureDependenciesLine(
-      ensureDependenciesLine(current, bomLine),
+      ensureDependenciesLine(
+        current,
+        bomLine,
+        /\b(?:implementation|api|runtimeOnly)\s*\(?\s*platform\s*\(?\s*["']com\.google\.firebase:firebase-bom:[0-9A-Za-z._+-]+["']\s*\)?\s*\)?/,
+      ),
       installationsLine,
+      /\b(?:implementation|api|runtimeOnly)\s*\(?\s*["']com\.google\.firebase:firebase-installations(?::[0-9A-Za-z._+-]+)?["']\s*\)?/,
     ),
     messagingLine,
+    /\b(?:implementation|api|runtimeOnly)\s*\(?\s*["']com\.google\.firebase:firebase-messaging(?::[0-9A-Za-z._+-]+)?["']\s*\)?/,
   );
-  return dependencies.includes(conditionalPlugin)
+  const activeConditional = stripGradleComments(dependencies);
+  const hasConditionalPlugin =
+    /if\s*\(\s*file\s*\(\s*["']google-services\.json["']\s*\)\.exists\s*\(\s*\)\s*\)\s*\{[\s\S]*?com\.google\.gms\.google-services[\s\S]*?\}/.test(
+      activeConditional,
+    );
+  return hasConditionalPlugin
     ? dependencies
     : `${dependencies.trimEnd()}\n\n${conditionalPlugin}\n`;
 }
 
-function ensurePluginsLine(text, line) {
-  if (text.includes("com.google.gms.google-services")) return text;
-  if (/plugins\s*\{/.test(text)) {
-    return text.replace(/plugins\s*\{/, (match) => `${match}\n${line}`);
+function removeLegacyGoogleServicesPluginDeclaration(text) {
+  const active = stripGradleComments(text);
+  const declRe =
+    /^[ \t]*(id\s*(?:\(\s*["']com\.google\.gms\.google-services["']\s*\)|["']com\.google\.gms\.google-services["']))/gm;
+  const edits = [];
+  let match;
+  while ((match = declRe.exec(active)) !== null) {
+    const lineStart = match.index;
+    const declEnd = lineStart + match[0].length;
+    const declStart = declEnd - match[1].length;
+    const lineEndIdx = text.indexOf("\n", declEnd);
+    const lineEnd = lineEndIdx >= 0 ? lineEndIdx : text.length;
+    const originalPrefix = text.slice(lineStart, declStart);
+    const originalTail = text.slice(declEnd, lineEnd);
+    // Preserve both preceding comment closers (`*/`) and trailing block
+    // comments (`/* ...`) by removing the entire line ONLY when nothing other
+    // than whitespace (or an optional `//` line comment) surrounds the declaration.
+    if (
+      /^[ \t]*$/.test(originalPrefix) &&
+      /^[ \t]*(?:\/\/[^\n]*)?$/.test(originalTail)
+    ) {
+      edits.push({ start: lineStart, end: lineEnd, replacement: "" });
+    } else {
+      edits.push({ start: declStart, end: declEnd, replacement: "" });
+    }
   }
-  return `plugins {\n${line}\n}\n\n${text}`;
+  if (edits.length === 0) return text;
+  let result = "";
+  let cursor = 0;
+  for (const edit of edits) {
+    result += text.slice(cursor, edit.start) + edit.replacement;
+    cursor = edit.end;
+  }
+  result += text.slice(cursor);
+  return result;
 }
 
-function ensureDependenciesLine(text, line) {
-  if (text.includes(line.trim())) return text;
-  if (/dependencies\s*\{/.test(text)) {
-    return text.replace(/dependencies\s*\{/, (match) => `${match}\n${line}`);
+function updateBomVersionInDependenciesBlock(text, version) {
+  const block = findTopLevelBlock(text, "dependencies");
+  if (!block) return text;
+  const inner = text.slice(block.openBrace + 1, block.closeBrace);
+  const updatedInner = replaceInUncommentedGradle(
+    inner,
+    /(["']com\.google\.firebase:firebase-bom:)[0-9A-Za-z._+-]+(["'])/g,
+    (_, prefix, suffix) => `${prefix}${version}${suffix}`,
+  );
+  return `${text.slice(0, block.openBrace + 1)}${updatedInner}${text.slice(block.closeBrace)}`;
+}
+
+function ensureDependenciesLine(text, line, activeArtifactPattern) {
+  const block = findTopLevelBlock(text, "dependencies");
+  if (block) {
+    const inner = text.slice(block.openBrace + 1, block.closeBrace);
+    const activeInner = stripGradleComments(inner);
+    if (activeArtifactPattern.test(activeInner)) return text;
+    return insertLineIntoBlock(text, block.openBrace + 1, line);
   }
   return `${text.trimEnd()}\n\ndependencies {\n${line}\n}\n`;
+}
+
+function insertLineIntoBlock(text, insertAt, line) {
+  const tail = text.slice(insertAt);
+  const startsWithNewline = tail.startsWith("\n") || tail.startsWith("\r\n");
+  return `${text.slice(0, insertAt)}\n${line}${startsWithNewline ? "" : "\n"}${tail}`;
+}
+
+function stripGradleComments(text) {
+  let out = "";
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    const next = text[index + 1];
+    if (ch === "/" && next === "/") {
+      out += "  ";
+      index += 2;
+      while (index < text.length && text[index] !== "\n") {
+        out += " ";
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out += "  ";
+      index += 2;
+      while (index < text.length) {
+        if (text[index] === "*" && text[index + 1] === "/") {
+          out += "  ";
+          index += 2;
+          break;
+        }
+        out += text[index] === "\n" ? "\n" : " ";
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out += ch;
+      index += 1;
+      while (index < text.length) {
+        if (text[index] === "\\" && index + 1 < text.length) {
+          out += text.slice(index, index + 2);
+          index += 2;
+          continue;
+        }
+        out += text[index];
+        if (text[index] === quote) {
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+      continue;
+    }
+    out += ch;
+    index += 1;
+  }
+  return out;
+}
+
+function replaceInUncommentedGradle(text, regex, replacer) {
+  const active = stripGradleComments(text);
+  const edits = [];
+  const matcher = new RegExp(
+    regex.source,
+    regex.flags.includes("g") ? regex.flags : `${regex.flags}g`,
+  );
+  let match;
+  while ((match = matcher.exec(active)) !== null) {
+    const replacement =
+      typeof replacer === "function" ? replacer(...match) : replacer;
+    edits.push({
+      start: match.index,
+      end: match.index + match[0].length,
+      replacement,
+    });
+    if (match[0].length === 0) matcher.lastIndex += 1;
+  }
+  if (edits.length === 0) return text;
+  let result = "";
+  let cursor = 0;
+  for (const edit of edits) {
+    result += text.slice(cursor, edit.start) + edit.replacement;
+    cursor = edit.end;
+  }
+  result += text.slice(cursor);
+  return result;
+}
+
+function findTopLevelBlock(text, blockName) {
+  const masked = stripGradleCommentsAndStrings(text);
+  let depth = 0;
+  for (let index = 0; index < masked.length; index += 1) {
+    const char = masked[index];
+    if (char === "{") {
+      depth += 1;
+      continue;
+    }
+    if (char === "}") {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth !== 0) continue;
+    if (!masked.startsWith(blockName, index)) continue;
+    const prev = index > 0 ? masked[index - 1] : "";
+    if (/[A-Za-z0-9_$.]/.test(prev)) continue;
+    let cursor = index + blockName.length;
+    if (/[A-Za-z0-9_$.]/.test(masked[cursor] ?? "")) continue;
+    while (cursor < masked.length && /\s/.test(masked[cursor])) cursor += 1;
+    if (masked[cursor] !== "{") continue;
+    const openBrace = cursor;
+    let blockDepth = 1;
+    for (let end = openBrace + 1; end < masked.length; end += 1) {
+      if (masked[end] === "{") blockDepth += 1;
+      else if (masked[end] === "}") {
+        blockDepth -= 1;
+        if (blockDepth === 0) {
+          return { start: index, openBrace, closeBrace: end };
+        }
+      }
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function stripGradleCommentsAndStrings(text) {
+  let out = "";
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    const next = text[index + 1];
+    if (ch === "/" && next === "/") {
+      out += "  ";
+      index += 2;
+      while (index < text.length && text[index] !== "\n") {
+        out += " ";
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out += "  ";
+      index += 2;
+      while (index < text.length) {
+        if (text[index] === "*" && text[index + 1] === "/") {
+          out += "  ";
+          index += 2;
+          break;
+        }
+        out += text[index] === "\n" ? "\n" : " ";
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out += " ";
+      index += 1;
+      while (index < text.length) {
+        if (text[index] === "\\" && index + 1 < text.length) {
+          out += "  ";
+          index += 2;
+          continue;
+        }
+        if (text[index] === quote) {
+          out += " ";
+          index += 1;
+          break;
+        }
+        out += text[index] === "\n" ? "\n" : " ";
+        index += 1;
+      }
+      continue;
+    }
+    out += ch;
+    index += 1;
+  }
+  return out;
 }
 
 function findByRelative(files, root, relativePaths) {

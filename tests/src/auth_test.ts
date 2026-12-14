@@ -971,9 +971,14 @@ test("a refresh never revives a signed-out account and only an issuer refusal dr
   await refreshMobileSession({ adapter, nativeBridge: signedOut, session: base, fetch: oidcFetch() });
   expect(await loadMobileSession({ adapter, nativeBridge: signedOut })).toBeUndefined();
 
-  const failing = (status: number): FetchLike => async (input, init) =>
+  const failing = (
+    status: number,
+    body?: Record<string, unknown>,
+  ): FetchLike => async (input, init) =>
     String(input).endsWith("/oauth/token") && init?.method === "POST"
-      ? new Response(null, { status })
+      ? body
+        ? Response.json(body, { status })
+        : new Response(null, { status })
       : oidcFetch()(input, init);
   const transient = memoryBridge();
   await persistMobileSession({ adapter, nativeBridge: transient, session: base });
@@ -982,8 +987,30 @@ test("a refresh never revives a signed-out account and only an issuer refusal dr
   ).rejects.toMatchObject({ name: "MobileSessionRefreshError", status: 503, rejected: false });
   expect((await loadMobileSession({ adapter, nativeBridge: transient }))?.accessToken).toBe("expired-access");
 
+  // Client/configuration errors and bodyless proxy 400/401 responses must not
+  // permanently retire a saved account (OAuth 2.0 §5.2).
+  await expect(
+    refreshMobileSession({
+      adapter,
+      nativeBridge: transient,
+      session: base,
+      fetch: failing(401, { error: "invalid_client" }),
+    }),
+  ).rejects.toMatchObject({ status: 401, rejected: false });
+  expect((await loadMobileSession({ adapter, nativeBridge: transient }))?.accessToken).toBe("expired-access");
+
   await expect(
     refreshMobileSession({ adapter, nativeBridge: transient, session: base, fetch: failing(400) }),
+  ).rejects.toMatchObject({ status: 400, rejected: false });
+  expect((await loadMobileSession({ adapter, nativeBridge: transient }))?.accessToken).toBe("expired-access");
+
+  await expect(
+    refreshMobileSession({
+      adapter,
+      nativeBridge: transient,
+      session: base,
+      fetch: failing(400, { error: "invalid_grant" }),
+    }),
   ).rejects.toMatchObject({ status: 400, rejected: true });
   expect(await loadMobileSession({ adapter, nativeBridge: transient })).toBeUndefined();
 });

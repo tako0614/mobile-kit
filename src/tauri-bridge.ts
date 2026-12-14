@@ -1,4 +1,5 @@
 import type {
+  FetchLike,
   MobileCallIntent,
   MobileBiometricPrompt,
   MobileLocalNotification,
@@ -249,11 +250,57 @@ export interface TauriBiometricAuthOptions {
   readonly confirmationRequired?: boolean;
 }
 
+export interface TauriBiometricStatus {
+  readonly isAvailable?: boolean;
+  readonly error?: string;
+}
+
 export interface TauriBiometricAdapter {
   readonly authenticate: (
     message: string,
     options?: TauriBiometricAuthOptions,
   ) => Promise<void>;
+  /** Optional runtime capability check (e.g. `@tauri-apps/plugin-biometric` `checkStatus`). */
+  readonly checkStatus?: () => Promise<TauriBiometricStatus>;
+}
+
+export type TauriHttpRequestInit = RequestInit & {
+  maxRedirections?: number;
+};
+
+export type TauriHttpFetchLike = (
+  input: RequestInfo | URL,
+  init?: TauriHttpRequestInit,
+) => Promise<Response>;
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Wraps `@tauri-apps/plugin-http`'s `fetch` so standard `redirect: "error"`
+ * and `redirect: "manual"` options are honored even though `tauri-plugin-http`
+ * ignores `RequestInit.redirect` and only honors `maxRedirections`.
+ */
+export function createTauriSafeFetch(baseFetch: TauriHttpFetchLike): FetchLike {
+  return async (input, init) => {
+    const effectiveRedirect =
+      init?.redirect ?? (input instanceof Request ? input.redirect : undefined);
+    const shouldBlockRedirects =
+      effectiveRedirect === "error" || effectiveRedirect === "manual";
+    const requestInit: TauriHttpRequestInit | undefined =
+      init || shouldBlockRedirects ? { ...init } : undefined;
+    if (requestInit && shouldBlockRedirects) {
+      requestInit.redirect = effectiveRedirect;
+      requestInit.maxRedirections = 0;
+    }
+    const response = await baseFetch(input, requestInit);
+    if (
+      effectiveRedirect === "error" &&
+      REDIRECT_STATUSES.has(response.status)
+    ) {
+      throw new TypeError("Unexpected redirect response.");
+    }
+    return response;
+  };
 }
 
 export type TauriPlatform =
@@ -472,6 +519,9 @@ export function createTauriPluginNativeBridge(
     authenticateBiometric: biometricAdapter
       ? async (prompt) => await authenticateBiometric(biometricAdapter, prompt)
       : undefined,
+    checkBiometricAvailable: biometricAdapter?.checkStatus
+      ? async () => await checkBiometricAvailable(biometricAdapter)
+      : undefined,
     requestCall: callAdapter
       ? async (input) => {
           await callAdapter.requestCall(input);
@@ -681,6 +731,18 @@ export async function authenticateBiometric(
   }
 }
 
+async function checkBiometricAvailable(
+  biometric: TauriBiometricAdapter,
+): Promise<boolean> {
+  if (!biometric.checkStatus) return true;
+  try {
+    const status = await biometric.checkStatus();
+    return status?.isAvailable === true;
+  } catch {
+    return false;
+  }
+}
+
 export function detectTauriRuntime(): boolean {
   const scope = globalThis as {
     readonly __TAURI__?: unknown;
@@ -780,11 +842,16 @@ export function createTauriInvokeKeystoreAdapter(
       const result = await options.invoke<unknown>("plugin:keystore|retrieve", {
         payload: { service, user },
       });
+      if (result === null || result === undefined) return null;
       if (typeof result === "string") return result;
-      if (isRecord(result)) {
-        return typeof result.value === "string" ? result.value : null;
+      if (
+        isRecord(result) &&
+        Object.prototype.hasOwnProperty.call(result, "value")
+      ) {
+        if (result.value === null || result.value === undefined) return null;
+        if (typeof result.value === "string") return result.value;
       }
-      return null;
+      throw new Error("Unexpected keystore retrieve response.");
     },
     async remove(service, user) {
       await options.invoke("plugin:keystore|remove", {
@@ -909,8 +976,17 @@ async function loadPersistentStrongholdPassword(
 async function loadKeystoreStrongholdPassword(
   options: CreateTauriKeystoreStrongholdPasswordOptions,
 ): Promise<string> {
-  const existing = await tryRetrieveKeystorePassword(options);
-  if (isUsableStrongholdPassword(existing)) {
+  // Propagate native retrieval errors instead of treating them as absent:
+  // generating a replacement seed after a transient OS keystore read error
+  // would overwrite the real key and brick access to an existing Stronghold vault.
+  const existing = await options.keystore.retrieve(
+    options.service,
+    options.user,
+  );
+  if (existing !== null && existing !== undefined) {
+    if (!isUsableStrongholdPassword(existing)) {
+      throw new Error("Stored native Stronghold password is invalid.");
+    }
     await removeVerifiedStrongholdPasswordMigrationFallback(options, existing);
     return existing;
   }
@@ -968,16 +1044,6 @@ async function removeVerifiedStrongholdPasswordMigrationFallback(
   }
   await handle.delete(key);
   await handle.save();
-}
-
-async function tryRetrieveKeystorePassword(
-  options: CreateTauriKeystoreStrongholdPasswordOptions,
-): Promise<string | null | undefined> {
-  try {
-    return await options.keystore.retrieve(options.service, options.user);
-  } catch {
-    return undefined;
-  }
 }
 
 function isUsableStrongholdPassword(value: unknown): value is string {

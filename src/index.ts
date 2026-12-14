@@ -145,6 +145,7 @@ export {
   type MobileClientState,
 } from "./client.ts";
 export {
+  isTakosumiConnectCallbackUrl,
   MAX_MOBILE_CONNECT_INPUT_LENGTH,
   parseMobileConnectInput,
   parseMobileConnectInputWithOptions,
@@ -311,6 +312,7 @@ export {
   createTauriPersistentStrongholdPassword,
   createTauriPluginNativeBridge,
   createTauriPushNotificationsAdapter,
+  createTauriSafeFetch,
   createTauriStrongholdSecureStore,
   detectTauriRuntime,
   isTauriMobilePlatform,
@@ -327,6 +329,9 @@ export {
   type CreateTauriStrongholdSecureStoreOptions,
   type TauriBiometricAdapter,
   type TauriBiometricAuthOptions,
+  type TauriBiometricStatus,
+  type TauriHttpFetchLike,
+  type TauriHttpRequestInit,
   type TauriBarcodeScannerAdapter,
   type TauriBarcodeScannerModule,
   type TauriDeepLinkAdapter,

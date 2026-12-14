@@ -6,6 +6,12 @@ import { inspectMobileReleaseVersions } from "./mobile-release-versions.mjs";
 import { validateMobileReleaseEvidence } from "./mobile-release-evidence-validation.mjs";
 import { inspectMobileReleaseIdentity } from "./mobile-release-identity.mjs";
 import { validateMobileReleaseAttestation } from "./mobile-release-attestation.mjs";
+import {
+  findAppleAppInfoPlists,
+  readRootApsEnvironment,
+  readRootPlistString,
+  TAKOS_APNS_ENVIRONMENT_PLIST_KEY,
+} from "./apple-entitlements.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 const appDir = path.resolve(args.appDir ?? process.cwd());
@@ -448,11 +454,27 @@ function checkAndroidFirebaseConfiguration(androidProject, googleServices) {
     )
     .map((filePath) => readText(filePath) ?? "")
     .join("\n");
-  const missingGradleMarkers = [
-    "com.google.gms.google-services",
-    "firebase-messaging",
-    "firebase-installations",
-  ].filter((marker) => !gradleText.includes(marker));
+  const activeGradle = gradleText
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "");
+  const missingGradleMarkers = [];
+  if (!activeGradle.includes("com.google.gms.google-services")) {
+    missingGradleMarkers.push("com.google.gms.google-services");
+  }
+  if (
+    !/\b(?:implementation|api|runtimeOnly)\s*\(?\s*["']com\.google\.firebase:firebase-messaging(?::[^"']+)?["']\s*\)?/.test(
+      activeGradle,
+    )
+  ) {
+    missingGradleMarkers.push("firebase-messaging");
+  }
+  if (
+    !/\b(?:implementation|api|runtimeOnly)\s*\(?\s*["']com\.google\.firebase:firebase-installations(?::[^"']+)?["']\s*\)?/.test(
+      activeGradle,
+    )
+  ) {
+    missingGradleMarkers.push("firebase-installations");
+  }
   if (missingGradleMarkers.length > 0) {
     blocker(
       "native.android.firebase_gradle_wiring_missing",
@@ -465,7 +487,8 @@ function checkAndroidFirebaseConfiguration(androidProject, googleServices) {
 }
 
 function checkAppleProductionEnvironment(appleProject) {
-  const entitlementFiles = collectFiles(appleProject).filter((filePath) =>
+  const appleFiles = collectFiles(appleProject);
+  const entitlementFiles = appleFiles.filter((filePath) =>
     filePath.endsWith(".entitlements"),
   );
   const environments = entitlementFiles
@@ -491,6 +514,35 @@ function checkAppleProductionEnvironment(appleProject) {
       RELEASE_ENVIRONMENT_ACTION,
     );
   }
+  const infoPlists = findAppleAppInfoPlists(appleFiles, appleProject);
+  if (infoPlists.length === 0) {
+    blocker(
+      "native.apple.info_plist_missing",
+      `iOS app Info.plist is missing for ${TAKOS_APNS_ENVIRONMENT_PLIST_KEY} verification.`,
+      "No generated app Info.plist was found under src-tauri/gen/apple.",
+      "Run tauri:ios:init and tauri:native-push:apply:release so Info.plist TakosApnsEnvironment matches the production aps-environment entitlement for App Store builds.",
+      RELEASE_ENVIRONMENT_ACTION,
+    );
+    return;
+  }
+  const infoEnvs = infoPlists.map((filePath) =>
+    readRootPlistString(
+      readText(filePath) ?? "",
+      TAKOS_APNS_ENVIRONMENT_PLIST_KEY,
+    ),
+  );
+  facts.appleInfoPlistApnsEnvironments = [
+    ...new Set(infoEnvs.filter((value) => value !== undefined)),
+  ];
+  if (infoEnvs.some((environment) => environment !== "production")) {
+    blocker(
+      "native.apple.info_plist_apns_environment_mismatch",
+      `iOS Info.plist ${TAKOS_APNS_ENVIRONMENT_PLIST_KEY} is missing or not production.`,
+      `Found ${TAKOS_APNS_ENVIRONMENT_PLIST_KEY} values: ${infoEnvs.map((v) => v ?? "missing").join(", ")}.`,
+      "Run tauri:native-push:apply:release so Info.plist TakosApnsEnvironment matches the production aps-environment entitlement for App Store builds.",
+      RELEASE_ENVIRONMENT_ACTION,
+    );
+  }
 }
 
 function collectFiles(directory) {
@@ -504,9 +556,7 @@ function collectFiles(directory) {
 }
 
 function readApsEnvironment(xml) {
-  return xml.match(
-    /<key>\s*aps-environment\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/,
-  )?.[1];
+  return readRootApsEnvironment(xml);
 }
 
 function checkLocalToolchain() {

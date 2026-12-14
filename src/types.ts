@@ -49,6 +49,11 @@ export interface MobileProductAdapter {
   readonly strictDiscoveryProduct?: boolean;
   readonly acceptAnyConnectProduct?: boolean;
   readonly acceptedConnectProducts?: readonly MobileProductKind[];
+  /**
+   * Optional explicit HTTPS origins allowed to deliver `/connect` Universal
+   * Link or App Link callbacks in addition to `<mobileScheme>://connect`.
+   */
+  readonly allowedConnectCallbackOrigins?: readonly string[];
   readonly urlPlaceholder: string;
   readonly primaryActionLabel: string;
   readonly accentColor: string;
@@ -87,6 +92,8 @@ export interface MobileConnectPayload {
   readonly product?: MobileProductKind;
   readonly setupTicket?: string;
   readonly handoffNonce?: string;
+  readonly runId?: string;
+  readonly capsuleId?: string;
 }
 
 export interface MobileRoutePayload {
@@ -330,7 +337,10 @@ export interface MobileAccountList {
  * session kept after a transient refresh failure, home load errors, unlock
  * retries, or process exit — never retires a scope.
  */
-export type MobileRetiredScopeReason = "signed-out" | "session-invalidated";
+export type MobileRetiredScopeReason =
+  | "signed-out"
+  | "session-invalidated"
+  | "evicted";
 
 /**
  * Non-secret identity of a removed saved-account scope, mirroring the
@@ -435,6 +445,12 @@ export interface NativeBridge {
   readonly authenticateBiometric?: (
     prompt: MobileBiometricPrompt,
   ) => Promise<boolean>;
+  /**
+   * Optional runtime availability probe (for example Tauri biometric
+   * `checkStatus()`). When present, the controller distinguishes an unavailable
+   * biometric/device-credential authenticator from a user cancellation.
+   */
+  readonly checkBiometricAvailable?: () => Promise<boolean>;
   readonly requestCall?: (input: MobileCallIntent) => Promise<void>;
   readonly writeClipboardText?: (input: MobileClipboardText) => Promise<void>;
 }

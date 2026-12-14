@@ -147,27 +147,25 @@ export function createTakosumiAppHandoffUrl(
   if (!url.hostname || url.username || url.password || url.hash) {
     throw new Error("App handoff baseUrl is invalid.");
   }
-  for (const key of [
-    "source",
-    "git",
-    "installConfigId",
-    "ref",
-    "sourcePath",
-    "path",
-    "name",
-    "product",
-    "return_uri",
-    "handoff_nonce",
-  ]) {
-    url.searchParams.delete(key);
+  // Normalize supported Host Center entry paths (`/`, `/install`, `/install/`,
+  // and legacy `/new`, `/new/`) to the canonical `/install` path, and fail
+  // closed on unsupported paths that `parseTakosumiInstallHandoffUrl` rejects.
+  if (
+    url.pathname === "/" ||
+    url.pathname === TAKOSUMI_APP_HANDOFF_PUBLIC_PATH ||
+    url.pathname === `${TAKOSUMI_APP_HANDOFF_PUBLIC_PATH}/` ||
+    url.pathname === TAKOSUMI_APP_HANDOFF_DASHBOARD_PATH ||
+    url.pathname === `${TAKOSUMI_APP_HANDOFF_DASHBOARD_PATH}/`
+  ) {
+    url.pathname = TAKOSUMI_APP_HANDOFF_PUBLIC_PATH;
+  } else {
+    throw new Error("App handoff baseUrl path is not supported.");
   }
-  for (const key of [...url.searchParams.keys()]) {
-    if (key.startsWith("var.") || key.startsWith("varjson.")) {
-      url.searchParams.delete(key);
-    }
-  }
-  const source = safeQueryValue(input.source);
-  const git = safeQueryValue(input.git);
+  // Drop any query parameters carried by the configured baseUrl so emitted
+  // `/install` links contain only the strict 9-parameter protocol vocabulary.
+  url.search = "";
+  const source = optionalPackedSource(input.source, "App handoff source");
+  const git = optionalGitUrl(input.git, "App handoff git");
   if (source && git) {
     throw new Error("App handoff URL requires exactly one of git or source.");
   }
@@ -179,8 +177,14 @@ export function createTakosumiAppHandoffUrl(
     "App handoff sourcePath",
   );
   const path = optionalInstallDirectoryPath(input.path, "App handoff path");
-  const ref = optionalQueryValue(input.ref, "App handoff ref");
-  const name = optionalQueryValue(input.name, "App handoff name");
+  const ref = optionalBoundedQueryValue(input.ref, "App handoff ref", 512);
+  const name = optionalBoundedQueryValue(input.name, "App handoff name", 96);
+  if (source?.hasSubdir && path) {
+    throw new Error("App handoff path conflicts with packed source subdirectory.");
+  }
+  if (source?.hasRef && ref) {
+    throw new Error("App handoff ref conflicts with packed source ref.");
+  }
 
   if (input.handoffNonce != null && (!input.product || !input.returnUri)) {
     throw new Error(
@@ -204,7 +208,7 @@ export function createTakosumiAppHandoffUrl(
       );
     }
   }
-  if (source) url.searchParams.set("source", source);
+  if (source) url.searchParams.set("source", source.value);
   if (!source && git) url.searchParams.set("git", git);
   if (ref) url.searchParams.set("ref", ref);
   if (sourcePath) url.searchParams.set("sourcePath", sourcePath);
@@ -263,8 +267,8 @@ export function createTakosumiAppConnectHref(
 export function createTakosumiAppInstallScheme(
   input: CreateTakosumiAppInstallSchemeInput,
 ): string {
-  const source = safeQueryValue(input.source);
-  const git = safeQueryValue(input.git);
+  const source = optionalPackedSource(input.source, "Install scheme source");
+  const git = optionalGitUrl(input.git, "Install scheme git");
   if (source && git) {
     throw new Error("Install scheme requires exactly one of git or source.");
   }
@@ -276,8 +280,16 @@ export function createTakosumiAppInstallScheme(
     "Install scheme sourcePath",
   );
   const path = optionalInstallDirectoryPath(input.path, "Install scheme path");
-  const ref = optionalQueryValue(input.ref, "Install scheme ref");
-  const name = optionalQueryValue(input.name, "Install scheme name");
+  const ref = optionalBoundedQueryValue(input.ref, "Install scheme ref", 512);
+  const name = optionalBoundedQueryValue(input.name, "Install scheme name", 96);
+  if (source?.hasSubdir && path) {
+    throw new Error(
+      "Install scheme path conflicts with packed source subdirectory.",
+    );
+  }
+  if (source?.hasRef && ref) {
+    throw new Error("Install scheme ref conflicts with packed source ref.");
+  }
   if (input.handoffNonce != null && (!input.product || !input.returnUri)) {
     throw new Error(
       "Install scheme handoff_nonce requires product and return_uri.",
@@ -300,7 +312,7 @@ export function createTakosumiAppInstallScheme(
       );
     }
   }
-  if (source) url.searchParams.set("source", source);
+  if (source) url.searchParams.set("source", source.value);
   if (!source && git) url.searchParams.set("git", git);
   if (ref) url.searchParams.set("ref", ref);
   if (sourcePath) url.searchParams.set("sourcePath", sourcePath);
@@ -590,19 +602,29 @@ function parseWhitelistedInstallSearchParams(
     return value;
   };
 
-  const source = field("source");
-  const git = field("git");
+  const rawSource = field("source");
+  const rawGit = field("git");
   const ref = field("ref");
   const sourcePath = field("sourcePath");
   const path = field("path");
   const name = field("name");
+  const parsedSource =
+    rawSource !== undefined ? parsePackedSource(rawSource) : undefined;
+  const git = rawGit !== undefined ? parseHttpsGitUrl(rawGit) : undefined;
   if (
+    (rawSource !== undefined && !parsedSource) ||
+    (rawGit !== undefined && !git) ||
+    (ref !== undefined && ref.length > 512) ||
+    (name !== undefined && name.length > 96) ||
     (sourcePath !== undefined &&
       !isCanonicalRepositoryDirectoryPath(sourcePath)) ||
-    (path !== undefined && !isCanonicalRepositoryDirectoryPath(path))
+    (path !== undefined && !isCanonicalRepositoryDirectoryPath(path)) ||
+    (parsedSource?.hasSubdir && path !== undefined) ||
+    (parsedSource?.hasRef && ref !== undefined)
   ) {
     invalid = true;
   }
+  const source = parsedSource?.value;
 
   let product: TakosumiAppProductKey | undefined;
   if (params.has("product")) {
@@ -650,6 +672,129 @@ function safeQueryValue(value: string | undefined): string | undefined {
   const parsed = parseBoundedString(value, 4096);
   if (!parsed || hasUnsafeBytes(parsed)) return undefined;
   return parsed;
+}
+
+function optionalBoundedQueryValue(
+  value: string | undefined,
+  label: string,
+  maxLength: number,
+): string | undefined {
+  if (value === undefined) return undefined;
+  const parsed = safeQueryValue(value);
+  if (!parsed || parsed !== value) throw new Error(`${label} is invalid.`);
+  if (parsed.length > maxLength) throw new Error(`${label} is too long.`);
+  return parsed;
+}
+
+function optionalGitUrl(
+  value: string | undefined,
+  label: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const parsed = parseHttpsGitUrl(trimmed);
+  if (!parsed || trimmed !== value) throw new Error(`${label} is invalid.`);
+  return parsed;
+}
+
+function optionalPackedSource(
+  value: string | undefined,
+  label: string,
+): ParsedPackedSource | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const parsed = parsePackedSource(trimmed);
+  if (!parsed || trimmed !== value) throw new Error(`${label} is invalid.`);
+  return parsed;
+}
+
+interface ParsedPackedSource {
+  readonly value: string;
+  readonly hasSubdir: boolean;
+  readonly hasRef: boolean;
+}
+
+function parseHttpsGitUrl(value: string): string | undefined {
+  if (
+    !value ||
+    value.trim() !== value ||
+    !value.startsWith("https://") ||
+    value.length > 2048 ||
+    hasUnsafeBytes(value)
+  ) {
+    return undefined;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (
+    url.protocol !== "https:" ||
+    !url.hostname ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    url.pathname === "/" ||
+    url.pathname.length <= 1
+  ) {
+    return undefined;
+  }
+  return value;
+}
+
+function parsePackedSource(value: string): ParsedPackedSource | undefined {
+  if (
+    !value ||
+    value.trim() !== value ||
+    value.length > 2048 ||
+    hasUnsafeBytes(value) ||
+    !value.startsWith("git::")
+  ) {
+    return undefined;
+  }
+  const rest = value.slice("git::".length);
+  if (rest.includes("#")) return undefined;
+
+  let baseAndSubdir = rest;
+  let hasRef = false;
+  const queryIndex = rest.indexOf("?");
+  if (queryIndex >= 0) {
+    baseAndSubdir = rest.slice(0, queryIndex);
+    const query = rest.slice(queryIndex + 1);
+    const params = new URLSearchParams(query);
+    const keys = [...params.keys()];
+    if (keys.length !== 1 || keys[0] !== "ref" || params.getAll("ref").length !== 1) {
+      return undefined;
+    }
+    const refValue = params.get("ref");
+    if (
+      !refValue ||
+      refValue.trim() !== refValue ||
+      refValue.length > 512 ||
+      hasUnsafeBytes(refValue)
+    ) {
+      return undefined;
+    }
+    hasRef = true;
+  }
+
+  if (!baseAndSubdir.startsWith("https://")) return undefined;
+  let gitPart = baseAndSubdir;
+  let hasSubdir = false;
+  const subdirIndex = baseAndSubdir.indexOf("//", "https://".length);
+  if (subdirIndex >= 0) {
+    gitPart = baseAndSubdir.slice(0, subdirIndex);
+    const subdir = baseAndSubdir.slice(subdirIndex + 2);
+    if (!isCanonicalRepositoryDirectoryPath(subdir)) return undefined;
+    hasSubdir = true;
+  }
+  if (!parseHttpsGitUrl(gitPart)) return undefined;
+  return { value, hasSubdir, hasRef };
 }
 
 function optionalQueryValue(

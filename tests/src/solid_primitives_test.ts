@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
-const kitRoot = new URL("../../../mobile-kit/", import.meta.url);
+const kitRoot = new URL("../../", import.meta.url);
 
 function readKit(path: string): string {
   return readFileSync(new URL(path, kitRoot), "utf8");
