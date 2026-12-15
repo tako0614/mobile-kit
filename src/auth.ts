@@ -363,8 +363,10 @@ export async function revokeMobileHostSession(
     },
   );
   if (!response.ok) {
+    await cancelResponseBody(response);
     throw new Error(`Host sign-out failed: ${response.status}`);
   }
+  await cancelResponseBody(response);
   return true;
 }
 
@@ -460,6 +462,7 @@ export async function revokeMobileOidcSession(
       }),
     });
     if (response.ok) accepted = true;
+    await cancelResponseBody(response);
   }
   return accepted;
 }
@@ -774,7 +777,8 @@ export function mobileSessionNeedsRefresh(
   if (!session.expiresAt) return false;
   const expiresAtMs = Date.parse(session.expiresAt);
   if (!Number.isFinite(expiresAtMs)) return true;
-  return expiresAtMs - (now?.() ?? new Date()).getTime() <= expiresSkewMs;
+  const effectiveSkewMs = session.refreshToken ? expiresSkewMs : 0;
+  return expiresAtMs - (now?.() ?? new Date()).getTime() <= effectiveSkewMs;
 }
 
 async function loadMobileAuthRequest(
@@ -845,6 +849,7 @@ async function exchangeHostSession(input: {
     },
   );
   if (!response.ok) {
+    await cancelResponseBody(response);
     throw new Error(`Host sign-in failed: ${response.status}`);
   }
   const token = (await response.json()) as Partial<OidcTokenResponse>;
@@ -977,4 +982,22 @@ async function readOAuthTokenErrorCode(
 
 function stringify(value: unknown): string {
   return JSON.stringify(value);
+}
+
+async function cancelResponseBody(response: Response): Promise<void> {
+  const body = response.body;
+  if (!body || body.locked) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve(body.cancel()).catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 250);
+      }),
+    ]);
+  } catch {
+    // Ignore stream cancellation failures on unread responses.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

@@ -309,6 +309,198 @@ export interface MobileClientController<Home = unknown> {
   ) => Promise<MobileClientActionResult>;
 }
 
+let globalHandoffSaveSequence = 0;
+const persistedHandoffNonceSequences = new Map<string, number>();
+interface SavedHandoffSnapshot {
+  readonly sequence: number;
+  readonly nonce: string;
+  readonly raw: string;
+}
+const latestSavedHandoffByStorage = new WeakMap<
+  object,
+  Map<string, SavedHandoffSnapshot>
+>();
+
+function registerPersistedHandoffNonceSequence(nonce: string): number {
+  const sequence = ++globalHandoffSaveSequence;
+  if (persistedHandoffNonceSequences.size >= 512) {
+    const oldest = persistedHandoffNonceSequences.keys().next().value;
+    if (oldest !== undefined) {
+      persistedHandoffNonceSequences.delete(oldest);
+    }
+  }
+  persistedHandoffNonceSequences.set(nonce, sequence);
+  return sequence;
+}
+
+function recordLatestSavedHandoff(
+  storage: object,
+  key: string,
+  snapshot: SavedHandoffSnapshot,
+): void {
+  let byKey = latestSavedHandoffByStorage.get(storage);
+  if (!byKey) {
+    byKey = new Map<string, SavedHandoffSnapshot>();
+    latestSavedHandoffByStorage.set(storage, byKey);
+  }
+  const existing = byKey.get(key);
+  if (!existing || snapshot.sequence >= existing.sequence) {
+    byKey.set(key, snapshot);
+  }
+}
+
+function getLatestSavedHandoff(
+  storage: object,
+  key: string,
+): SavedHandoffSnapshot | undefined {
+  return latestSavedHandoffByStorage.get(storage)?.get(key);
+}
+
+function clearLatestSavedHandoffIf(
+  storage: object,
+  key: string,
+  predicate: (snapshot: SavedHandoffSnapshot) => boolean,
+): void {
+  const byKey = latestSavedHandoffByStorage.get(storage);
+  const existing = byKey?.get(key);
+  if (existing && predicate(existing)) {
+    byKey!.delete(key);
+  }
+}
+
+async function restoreHandoffSnapshot(
+  storage: NonNullable<NativeBridge["storage"]>,
+  key: string,
+  initialSnapshot: SavedHandoffSnapshot,
+): Promise<void> {
+  let target: SavedHandoffSnapshot | undefined = initialSnapshot;
+  for (let pass = 0; pass < 4 && target; pass += 1) {
+    const before = getLatestSavedHandoff(storage, key);
+    if (before !== target) {
+      target = before;
+      if (!target) return;
+    }
+    await storage.set(key, target.raw).catch(() => undefined);
+    const after = getLatestSavedHandoff(storage, key);
+    if (after === target) return;
+    if (!after) {
+      // Cancelled or consumed while the restoration write was in flight:
+      // remove the stale write so it never resurrects a cancelled nonce.
+      await storage.delete(key).catch(() => undefined);
+      const afterDelete = getLatestSavedHandoff(storage, key);
+      if (!afterDelete) return;
+      target = afterDelete;
+      continue;
+    }
+    target = after;
+  }
+}
+
+interface SharedPushOwnerRecord {
+  committed: boolean;
+  readonly onExternalDelete: () => void;
+}
+interface SharedPushKeyState {
+  readonly owners: Map<symbol, SharedPushOwnerRecord>;
+  readonly deferredCleanups: Array<() => void>;
+}
+const activePushOwnersByStore = new WeakMap<
+  object,
+  Map<string, SharedPushKeyState>
+>();
+
+function getOrCreateSharedPushKeyState(
+  scope: object,
+  key: string,
+): SharedPushKeyState {
+  let byKey = activePushOwnersByStore.get(scope);
+  if (!byKey) {
+    byKey = new Map<string, SharedPushKeyState>();
+    activePushOwnersByStore.set(scope, byKey);
+  }
+  let state = byKey.get(key);
+  if (!state) {
+    state = {
+      owners: new Map<symbol, SharedPushOwnerRecord>(),
+      deferredCleanups: [],
+    };
+    byKey.set(key, state);
+  }
+  return state;
+}
+
+function claimSharedPushOwner(
+  scope: object,
+  key: string,
+  ownerId: symbol,
+  committed: boolean,
+  onExternalDelete: () => void,
+): void {
+  const state = getOrCreateSharedPushKeyState(scope, key);
+  state.owners.set(ownerId, { committed, onExternalDelete });
+  if (committed) {
+    state.deferredCleanups.length = 0;
+  }
+}
+
+function releaseSharedPushOwner(
+  scope: object,
+  key: string,
+  ownerId: symbol,
+): void {
+  const byKey = activePushOwnersByStore.get(scope);
+  const state = byKey?.get(key);
+  if (!state) return;
+  state.owners.delete(ownerId);
+  if (state.owners.size === 0) {
+    const pendingCleanups = state.deferredCleanups.splice(0);
+    byKey!.delete(key);
+    for (const runCleanup of pendingCleanups) {
+      runCleanup();
+    }
+  }
+}
+
+function deferOrSkipForOtherSharedPushOwner(
+  scope: object,
+  key: string,
+  ownerId: symbol,
+  deferredCleanup: () => void,
+): boolean {
+  const state = activePushOwnersByStore.get(scope)?.get(key);
+  if (!state || state.owners.size === 0) return false;
+  let hasOtherOwner = false;
+  let hasCommittedOther = false;
+  for (const [existingId, record] of state.owners) {
+    if (existingId !== ownerId) {
+      hasOtherOwner = true;
+      if (record.committed) {
+        hasCommittedOther = true;
+        break;
+      }
+    }
+  }
+  if (!hasOtherOwner) return false;
+  if (!hasCommittedOther) {
+    state.deferredCleanups.push(deferredCleanup);
+  }
+  return true;
+}
+
+function notifyOtherSharedPushOwnersOfDelete(
+  scope: object,
+  key: string,
+  ownerId: symbol,
+): void {
+  const state = activePushOwnersByStore.get(scope)?.get(key);
+  if (!state) return;
+  for (const [existingId, record] of [...state.owners.entries()]) {
+    if (existingId !== ownerId) {
+      record.onExternalDelete();
+    }
+  }
+}
+
 export function createMobileClientController<Home = unknown>(
   options: CreateMobileClientControllerOptions<Home>,
 ): MobileClientController<Home> {
@@ -365,12 +557,34 @@ export function createMobileClientController<Home = unknown>(
   const unsettledPushUnlisteners = new Set<Promise<void>>();
   let pushListenerQueue: Promise<void> = Promise.resolve();
   let sessionLifecycleEpoch = 0;
+  let activeSessionCommitEpoch: number | undefined;
   let sessionActivationAttempt = 0;
   let pendingActivatingAccountId: string | undefined;
   let sessionStorageQueue: Promise<void> = Promise.resolve();
   const inFlightRefreshes = new Map<string, Promise<MobileSession>>();
   let pushOperationQueue: Promise<void> = Promise.resolve();
+  let pushRegistrationGeneration = 0;
+  interface PusherOwnershipEntry {
+    committedGen?: number;
+    committedEpoch?: number;
+    readonly pendingGens: Map<number, number>;
+    readonly pendingNeedsReapply: Set<number>;
+    deferredLateGen?: number;
+    deferredLateTarget?: {
+      readonly session: MobileSession;
+      readonly registration: MobilePushRegistration;
+    };
+  }
+  const pusherOwnership = new Map<string, PusherOwnershipEntry>();
+  const controllerPushOwnerId = Symbol("mobile-client-push-owner");
+  const pushOwnerScope: object =
+    options.nativeBridge.storage ??
+    options.nativeBridge.secureStore ??
+    options.nativeBridge;
+  const ownedSharedPushKeys = new Set<string>();
   let connectionEpoch = 0;
+  let externalConnectionEpoch = 0;
+  let signOutGeneration = 0;
   let connectionAbortController: AbortController | undefined;
   let routeOperationEpoch = 0;
   let launchDispatchGeneration = 0;
@@ -380,7 +594,469 @@ export function createMobileClientController<Home = unknown>(
   let pendingRouteOriginHostUrl: string | undefined;
   let signInOperationEpoch = 0;
   let activeSignInEpoch: number | undefined;
+  let unlockOperationEpoch = 0;
+  let activeUnlockEpoch: number | undefined;
   let started = false;
+
+  function advanceConnectionEpoch(
+    source: "external" | "startup-drain" = "external",
+  ): number {
+    connectionEpoch += 1;
+    if (source === "external") {
+      externalConnectionEpoch += 1;
+    }
+    return connectionEpoch;
+  }
+
+  function rememberConsumedHandoffNonce(nonce: string | undefined): void {
+    if (!nonce) return;
+    if (consumedHandoffNonces.size >= 256) {
+      consumedHandoffNonces.clear();
+    }
+    consumedHandoffNonces.add(nonce);
+  }
+
+  function pushOwnershipKey(
+    session: MobileSession,
+    registration: MobilePushRegistration,
+  ): string {
+    let normalizedHost = session.hostUrl;
+    try {
+      normalizedHost = normalizeHostUrl(session.hostUrl);
+    } catch {
+      normalizedHost = session.hostUrl;
+    }
+    return JSON.stringify([
+      normalizedHost,
+      session.accountId ?? "",
+      session.product,
+      registration.provider ?? "",
+      registration.environment ?? "",
+      registration.token,
+    ]);
+  }
+
+  function getOrCreatePusherEntry(key: string): PusherOwnershipEntry {
+    let entry = pusherOwnership.get(key);
+    if (!entry) {
+      entry = {
+        pendingGens: new Map<number, number>(),
+        pendingNeedsReapply: new Set<number>(),
+      };
+      pusherOwnership.set(key, entry);
+    }
+    return entry;
+  }
+
+  function prunePusherEntry(key: string): void {
+    const entry = pusherOwnership.get(key);
+    if (
+      entry &&
+      entry.committedGen === undefined &&
+      entry.pendingGens.size === 0 &&
+      entry.pendingNeedsReapply.size === 0 &&
+      entry.deferredLateGen === undefined
+    ) {
+      pusherOwnership.delete(key);
+    }
+  }
+
+  function isPusherActivelyCommitted(
+    key: string,
+    entry: PusherOwnershipEntry | undefined,
+  ): boolean {
+    if (!entry || entry.committedGen === undefined) return false;
+    if (
+      entry.committedEpoch !== sessionLifecycleEpoch ||
+      activeSessionCommitEpoch === sessionLifecycleEpoch
+    ) {
+      return false;
+    }
+    if (!state.session || !state.pushRegistration) return false;
+    return pushOwnershipKey(state.session, state.pushRegistration) === key;
+  }
+
+  function hasNewerActivePendingPusher(
+    entry: PusherOwnershipEntry | undefined,
+    generation: number,
+  ): boolean {
+    if (!entry) return false;
+    if (activeSessionCommitEpoch === sessionLifecycleEpoch) return false;
+    for (const [pendingGen, pendingEpoch] of entry.pendingGens) {
+      if (
+        pendingGen > generation &&
+        pendingGen === pushRegistrationGeneration &&
+        pendingEpoch === sessionLifecycleEpoch
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function markActivePendingPushersForReapply(
+    entry: PusherOwnershipEntry,
+    deleteGen: number,
+  ): boolean {
+    if (activeSessionCommitEpoch === sessionLifecycleEpoch) return false;
+    let marked = false;
+    for (const [pendingGen, pendingEpoch] of entry.pendingGens) {
+      if (
+        pendingGen > deleteGen &&
+        pendingGen === pushRegistrationGeneration &&
+        pendingEpoch === sessionLifecycleEpoch
+      ) {
+        entry.pendingNeedsReapply.add(pendingGen);
+        marked = true;
+      }
+    }
+    return marked;
+  }
+
+  function consumePendingNeedsReapply(
+    session: MobileSession,
+    registration: MobilePushRegistration,
+    generation: number,
+  ): boolean {
+    const key = pushOwnershipKey(session, registration);
+    const entry = pusherOwnership.get(key);
+    if (!entry) return false;
+    return entry.pendingNeedsReapply.delete(generation);
+  }
+
+  function handleExternalPushDeleteForKey(key: string): void {
+    void enqueuePushOperation(async () => {
+      const entry = pusherOwnership.get(key);
+      if (!entry || !options.registerPush) return;
+      if (markActivePendingPushersForReapply(entry, 0)) {
+        return;
+      }
+      if (
+        entry.committedGen === undefined ||
+        !isPusherActivelyCommitted(key, entry) ||
+        !state.session ||
+        !state.pushRegistration
+      ) {
+        return;
+      }
+      if (entry.committedGen !== pushRegistrationGeneration) {
+        entry.committedGen = undefined;
+        entry.committedEpoch = undefined;
+        prunePusherEntry(key);
+        releaseSharedPushOwnershipIfIdle(key);
+        publish({ pushRegistration: undefined });
+        return;
+      }
+      await reapplyActivePushRegistration(
+        state.session,
+        state.pushRegistration,
+        sessionLifecycleEpoch,
+      );
+    });
+  }
+
+  function claimSharedPushOwnership(key: string, committed: boolean): void {
+    ownedSharedPushKeys.add(key);
+    claimSharedPushOwner(pushOwnerScope, key, controllerPushOwnerId, committed, () => {
+      handleExternalPushDeleteForKey(key);
+    });
+  }
+
+  function releaseSharedPushOwnershipIfIdle(key: string): void {
+    const entry = pusherOwnership.get(key);
+    if (
+      isPusherActivelyCommitted(key, entry) ||
+      hasNewerActivePendingPusher(entry, 0)
+    ) {
+      return;
+    }
+    ownedSharedPushKeys.delete(key);
+    releaseSharedPushOwner(pushOwnerScope, key, controllerPushOwnerId);
+  }
+
+  function releaseAllSharedPushOwnership(): void {
+    for (const key of ownedSharedPushKeys) {
+      releaseSharedPushOwner(pushOwnerScope, key, controllerPushOwnerId);
+    }
+    ownedSharedPushKeys.clear();
+  }
+
+  function deferOrSkipIfOwnedByAnotherController(
+    key: string,
+    session: MobileSession,
+    registration: MobilePushRegistration,
+    generation: number,
+  ): boolean {
+    return deferOrSkipForOtherSharedPushOwner(
+      pushOwnerScope,
+      key,
+      controllerPushOwnerId,
+      () => {
+        void enqueuePushOperation(async () => {
+          const entry = pusherOwnership.get(key);
+          if (
+            isPusherActivelyCommitted(key, entry) ||
+            hasNewerActivePendingPusher(entry, generation)
+          ) {
+            return;
+          }
+          if (
+            deferOrSkipIfOwnedByAnotherController(
+              key,
+              session,
+              registration,
+              generation,
+            )
+          ) {
+            return;
+          }
+          await unregisterPushBestEffort(session, registration, generation);
+        });
+      },
+    );
+  }
+
+  function clearPendingPusherAttempt(
+    session: MobileSession,
+    registration: MobilePushRegistration,
+    generation: number,
+  ): void {
+    const key = pushOwnershipKey(session, registration);
+    const entry = pusherOwnership.get(key);
+    if (!entry) return;
+    entry.pendingGens.delete(generation);
+    entry.pendingNeedsReapply.delete(generation);
+    prunePusherEntry(key);
+    releaseSharedPushOwnershipIfIdle(key);
+  }
+
+  function beginPendingPusher(
+    session: MobileSession,
+    registration: MobilePushRegistration,
+    generation: number,
+    epoch: number,
+  ): void {
+    const key = pushOwnershipKey(session, registration);
+    getOrCreatePusherEntry(key).pendingGens.set(generation, epoch);
+    claimSharedPushOwnership(
+      key,
+      isPusherActivelyCommitted(key, pusherOwnership.get(key)),
+    );
+  }
+
+  function commitPusherOwnership(
+    session: MobileSession,
+    registration: MobilePushRegistration,
+    generation: number,
+    epoch: number,
+  ): void {
+    const key = pushOwnershipKey(session, registration);
+    const entry = getOrCreatePusherEntry(key);
+    entry.pendingGens.delete(generation);
+    entry.pendingNeedsReapply.delete(generation);
+    entry.committedGen = generation;
+    entry.committedEpoch = epoch;
+    entry.deferredLateGen = undefined;
+    entry.deferredLateTarget = undefined;
+    claimSharedPushOwnership(key, true);
+  }
+
+  async function flushOrphanedDeferredPushers(): Promise<void> {
+    const targets: Array<{
+      readonly key: string;
+      readonly session: MobileSession;
+      readonly registration: MobilePushRegistration;
+      readonly generation: number;
+    }> = [];
+    for (const [key, entry] of [...pusherOwnership.entries()]) {
+      if (
+        entry.deferredLateGen !== undefined &&
+        entry.deferredLateTarget !== undefined &&
+        !isPusherActivelyCommitted(key, entry) &&
+        !hasNewerActivePendingPusher(entry, entry.deferredLateGen)
+      ) {
+        targets.push({
+          key,
+          session: entry.deferredLateTarget.session,
+          registration: entry.deferredLateTarget.registration,
+          generation: entry.deferredLateGen,
+        });
+        entry.deferredLateGen = undefined;
+        entry.deferredLateTarget = undefined;
+        prunePusherEntry(key);
+      }
+    }
+    for (const target of targets) {
+      if (
+        deferOrSkipIfOwnedByAnotherController(
+          target.key,
+          target.session,
+          target.registration,
+          target.generation,
+        )
+      ) {
+        continue;
+      }
+      await unregisterPushBestEffort(
+        target.session,
+        target.registration,
+        target.generation,
+      );
+    }
+  }
+
+  async function handleStalePusherSuccess(
+    session: MobileSession,
+    registration: MobilePushRegistration,
+    generation: number,
+  ): Promise<void> {
+    const key = pushOwnershipKey(session, registration);
+    const entry = pusherOwnership.get(key);
+    entry?.pendingGens.delete(generation);
+    entry?.pendingNeedsReapply.delete(generation);
+    if (isPusherActivelyCommitted(key, entry)) {
+      prunePusherEntry(key);
+      return;
+    }
+    if (hasNewerActivePendingPusher(entry, generation)) {
+      const targetEntry = getOrCreatePusherEntry(key);
+      if (
+        targetEntry.deferredLateGen === undefined ||
+        generation > targetEntry.deferredLateGen
+      ) {
+        targetEntry.deferredLateGen = generation;
+        targetEntry.deferredLateTarget = { session, registration };
+      }
+      return;
+    }
+    if (entry) {
+      if (
+        entry.committedGen !== undefined &&
+        !isPusherActivelyCommitted(key, entry)
+      ) {
+        entry.committedGen = undefined;
+        entry.committedEpoch = undefined;
+      }
+      if (
+        entry.deferredLateGen !== undefined &&
+        entry.deferredLateGen <= generation
+      ) {
+        entry.deferredLateGen = undefined;
+        entry.deferredLateTarget = undefined;
+      }
+      prunePusherEntry(key);
+    }
+    releaseSharedPushOwnershipIfIdle(key);
+    if (
+      deferOrSkipIfOwnedByAnotherController(
+        key,
+        session,
+        registration,
+        generation,
+      )
+    ) {
+      return;
+    }
+    await unregisterPushBestEffort(session, registration, generation);
+  }
+
+  async function handleFailedPusherAttempt(
+    session: MobileSession,
+    registration: MobilePushRegistration,
+    generation: number,
+  ): Promise<void> {
+    const key = pushOwnershipKey(session, registration);
+    const entry = pusherOwnership.get(key);
+    if (!entry) return;
+    entry.pendingGens.delete(generation);
+    const neededReapply = entry.pendingNeedsReapply.delete(generation);
+    if (
+      neededReapply &&
+      generation === pushRegistrationGeneration &&
+      isPusherActivelyCommitted(key, entry) &&
+      state.session &&
+      state.pushRegistration
+    ) {
+      await reapplyActivePushRegistration(
+        state.session,
+        state.pushRegistration,
+        sessionLifecycleEpoch,
+      );
+      return;
+    }
+    if (
+      entry.deferredLateGen !== undefined &&
+      entry.deferredLateTarget !== undefined &&
+      !isPusherActivelyCommitted(key, entry) &&
+      !hasNewerActivePendingPusher(entry, entry.deferredLateGen)
+    ) {
+      const lateTarget = entry.deferredLateTarget;
+      const lateGen = entry.deferredLateGen;
+      entry.deferredLateGen = undefined;
+      entry.deferredLateTarget = undefined;
+      prunePusherEntry(key);
+      releaseSharedPushOwnershipIfIdle(key);
+      if (
+        deferOrSkipIfOwnedByAnotherController(
+          key,
+          lateTarget.session,
+          lateTarget.registration,
+          lateGen,
+        )
+      ) {
+        return;
+      }
+      await unregisterPushBestEffort(
+        lateTarget.session,
+        lateTarget.registration,
+        lateGen,
+      );
+      return;
+    }
+    prunePusherEntry(key);
+    releaseSharedPushOwnershipIfIdle(key);
+  }
+
+  async function unregisterPusherIfUnowned(
+    session: MobileSession,
+    registration: MobilePushRegistration,
+    deleteGen: number,
+  ): Promise<void> {
+    const key = pushOwnershipKey(session, registration);
+    const entry = pusherOwnership.get(key);
+    if (
+      (isPusherActivelyCommitted(key, entry) &&
+        entry!.committedGen !== undefined &&
+        entry!.committedGen > deleteGen) ||
+      hasNewerActivePendingPusher(entry, deleteGen)
+    ) {
+      return;
+    }
+    if (entry) {
+      entry.committedGen = undefined;
+      entry.committedEpoch = undefined;
+      if (
+        entry.deferredLateGen !== undefined &&
+        entry.deferredLateGen <= deleteGen
+      ) {
+        entry.deferredLateGen = undefined;
+        entry.deferredLateTarget = undefined;
+      }
+      prunePusherEntry(key);
+    }
+    releaseSharedPushOwnershipIfIdle(key);
+    if (
+      deferOrSkipIfOwnedByAnotherController(
+        key,
+        session,
+        registration,
+        deleteGen,
+      )
+    ) {
+      return;
+    }
+    await unregisterPushBestEffort(session, registration, deleteGen);
+  }
 
   function publish(next: Partial<MobileClientState<Home>>) {
     if ("pendingRoute" in next && next.pendingRoute === undefined) {
@@ -407,6 +1083,7 @@ export function createMobileClientController<Home = unknown>(
     readonly hostCenterOrigin: string;
     readonly addingAccount: boolean;
     readonly generation: number;
+    readonly sequence: number;
   }): Promise<boolean> {
     return await enqueueHandoffStorage(async () => {
       if (input.generation !== handoffLaunchGeneration) return false;
@@ -420,13 +1097,37 @@ export function createMobileClientController<Home = unknown>(
         hostCenterOrigin: input.hostCenterOrigin,
         addingAccount: input.addingAccount,
       };
-      if (options.nativeBridge.storage) {
-        await options.nativeBridge.storage.set(
+      const raw = JSON.stringify(record);
+      const storage = options.nativeBridge.storage;
+      if (storage) {
+        await storage.set(handoffNonceStorageKey, raw);
+        const existingLatest = getLatestSavedHandoff(
+          storage,
           handoffNonceStorageKey,
-          JSON.stringify(record),
         );
+        if (existingLatest && existingLatest.sequence > input.sequence) {
+          // A newer nonce was already persisted while our delayed set() was in
+          // flight; restore that newer record instead of leaving stale data.
+          await restoreHandoffSnapshot(
+            storage,
+            handoffNonceStorageKey,
+            existingLatest,
+          );
+          if (input.generation !== handoffLaunchGeneration) {
+            rememberConsumedHandoffNonce(input.nonce);
+            return false;
+          }
+        } else {
+          recordLatestSavedHandoff(storage, handoffNonceStorageKey, {
+            sequence: input.sequence,
+            nonce: input.nonce,
+            raw,
+          });
+        }
       }
       if (input.generation !== handoffLaunchGeneration) {
+        rememberConsumedHandoffNonce(input.nonce);
+        await clearPendingHandoffNonceLocked(input.nonce, input.sequence);
         return false;
       }
       pendingHandoffNonce = record;
@@ -434,50 +1135,153 @@ export function createMobileClientController<Home = unknown>(
     });
   }
 
-  async function clearPendingHandoffNonceLocked(
-    expectedNonce?: string,
-  ): Promise<boolean> {
-    if (expectedNonce !== undefined) {
-      if (
-        pendingHandoffNonce &&
-        !constantTimeStringEqual(pendingHandoffNonce.nonce, expectedNonce)
-      ) {
+  async function readStoredHandoffNonceState(): Promise<{
+    readonly present: boolean;
+    readonly nonce?: string;
+  }> {
+    if (!options.nativeBridge.storage) return { present: false };
+    try {
+      const raw = await options.nativeBridge.storage.get(
+        handoffNonceStorageKey,
+      );
+      if (raw === undefined) return { present: false };
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (isPlainRecord(parsed)) {
+          return {
+            present: true,
+            nonce: parseTakosumiAppHandoffNonce(parsed.nonce),
+          };
+        }
+      } catch {
+        // Corrupt persisted record can still be cleared.
+      }
+      return { present: true };
+    } catch {
+      return { present: true };
+    }
+  }
+
+  function isStoredHandoffNonceProtected(
+    storedNonce: string | undefined,
+    expectedNonce: string | undefined,
+    maxSequence: number | undefined,
+  ): boolean {
+    if (!storedNonce) return false;
+    if (
+      expectedNonce !== undefined &&
+      !constantTimeStringEqual(storedNonce, expectedNonce)
+    ) {
+      return true;
+    }
+    if (maxSequence !== undefined) {
+      const storedSequence = persistedHandoffNonceSequences.get(storedNonce);
+      if (storedSequence !== undefined && storedSequence > maxSequence) {
         return true;
       }
-      if (!pendingHandoffNonce) {
-        try {
-          const raw = await options.nativeBridge.storage?.get(
-            handoffNonceStorageKey,
-          );
-          if (raw) {
-            const parsed = JSON.parse(raw) as unknown;
-            if (isPlainRecord(parsed)) {
-              const storedNonce = parseTakosumiAppHandoffNonce(parsed.nonce);
-              if (
-                storedNonce &&
-                !constantTimeStringEqual(storedNonce, expectedNonce)
-              ) {
-                return true;
-              }
-            }
-          }
-        } catch {
-          // Proceed with clearing corrupt persisted record.
-        }
-      }
     }
-    pendingHandoffNonce = undefined;
+    return false;
+  }
+
+  async function clearPendingHandoffNonceLocked(
+    expectedNonce?: string,
+    maxSequence?: number,
+  ): Promise<boolean> {
+    const clearStartedSequence = globalHandoffSaveSequence;
+    const storage = options.nativeBridge.storage;
+    const isProtectedLatest = (snapshot: SavedHandoffSnapshot): boolean =>
+      isStoredHandoffNonceProtected(
+        snapshot.nonce,
+        expectedNonce,
+        maxSequence,
+      ) || snapshot.sequence > clearStartedSequence;
+    const restoreProtectedLatestIfOverwritten = async (): Promise<boolean> => {
+      if (!storage) return false;
+      const latest = getLatestSavedHandoff(storage, handoffNonceStorageKey);
+      if (!latest || !isProtectedLatest(latest)) return false;
+      const after = await readStoredHandoffNonceState();
+      if (!after.present || after.nonce !== latest.nonce) {
+        await restoreHandoffSnapshot(storage, handoffNonceStorageKey, latest);
+      }
+      return true;
+    };
+    if (
+      expectedNonce !== undefined &&
+      pendingHandoffNonce &&
+      !constantTimeStringEqual(pendingHandoffNonce.nonce, expectedNonce)
+    ) {
+      return true;
+    }
+    const stored = await readStoredHandoffNonceState();
+    const clearedNonce =
+      expectedNonce ?? pendingHandoffNonce?.nonce ?? stored.nonce;
+    if (
+      expectedNonce === undefined ||
+      !pendingHandoffNonce ||
+      constantTimeStringEqual(pendingHandoffNonce.nonce, expectedNonce)
+    ) {
+      pendingHandoffNonce = undefined;
+    }
+    if (
+      isStoredHandoffNonceProtected(stored.nonce, expectedNonce, maxSequence)
+    ) {
+      rememberConsumedHandoffNonce(expectedNonce);
+      return true;
+    }
+    if (await restoreProtectedLatestIfOverwritten()) {
+      rememberConsumedHandoffNonce(expectedNonce);
+      return true;
+    }
+    rememberConsumedHandoffNonce(clearedNonce);
+    if (storage) {
+      clearLatestSavedHandoffIf(
+        storage,
+        handoffNonceStorageKey,
+        (snapshot) => !isProtectedLatest(snapshot),
+      );
+    }
+    if (!stored.present) {
+      return true;
+    }
     try {
-      await options.nativeBridge.storage?.delete(handoffNonceStorageKey);
+      await storage?.delete(handoffNonceStorageKey);
+      await restoreProtectedLatestIfOverwritten();
       return true;
     } catch {
+      if (await restoreProtectedLatestIfOverwritten()) {
+        return false;
+      }
+      // If storage.delete fails transiently (including when a store removes
+      // the in-memory entry before a failing disk save()), neutralize the
+      // persisted record with a cancelled tombstone unless a newer nonce
+      // replaced it, so a cold start cannot replay the cancelled nonce. Still
+      // return false so single-use consumption fails closed.
+      const currentStored = await readStoredHandoffNonceState();
+      if (
+        !isStoredHandoffNonceProtected(
+          currentStored.nonce,
+          expectedNonce,
+          maxSequence,
+        )
+      ) {
+        await storage
+          ?.set(
+            handoffNonceStorageKey,
+            JSON.stringify({ version: 1, cancelled: true }),
+          )
+          .catch(() => undefined);
+        await restoreProtectedLatestIfOverwritten();
+      }
       return false;
     }
   }
 
-  async function clearPendingHandoffNonce(expectedNonce?: string) {
+  async function clearPendingHandoffNonce(
+    expectedNonce?: string,
+    maxSequence?: number,
+  ) {
     await enqueueHandoffStorage(() =>
-      clearPendingHandoffNonceLocked(expectedNonce),
+      clearPendingHandoffNonceLocked(expectedNonce, maxSequence),
     );
   }
 
@@ -579,6 +1383,7 @@ export function createMobileClientController<Home = unknown>(
   ): Promise<PendingHandoffNonceRecord | undefined> {
     if (!candidate) return undefined;
     return await enqueueHandoffStorage(async () => {
+      if (consumedHandoffNonces.has(candidate)) return undefined;
       const pending = await loadPendingHandoffNonceLocked();
       if (!pending) return undefined;
       return constantTimeStringEqual(pending.nonce, candidate)
@@ -779,6 +1584,9 @@ export function createMobileClientController<Home = unknown>(
     if (!keepActiveSession) {
       const epoch = invalidateSessionLifecycle();
       await stopPushEventListeners();
+      await enqueuePushOperation(async () => {
+        await flushOrphanedDeferredPushers();
+      });
       const outcome = await enqueueSessionStorageOperation(async () => {
         const before = await loadAccountList();
         if (epoch !== sessionLifecycleEpoch) return undefined;
@@ -910,6 +1718,10 @@ export function createMobileClientController<Home = unknown>(
       readonly keepActiveSessionOnFailure?: boolean;
       readonly preservePendingConnect?: boolean;
       readonly invalidateConnectOnCommit?: boolean;
+      readonly fromStartupDrain?: boolean;
+      readonly expectedExternalConnectionEpoch?: number;
+      readonly expectedSignInOperationEpoch?: number;
+      readonly unlockAttemptEpoch?: number;
     } = {},
   ): Promise<{
     readonly outcome: "activated" | "failed" | "superseded";
@@ -949,6 +1761,8 @@ export function createMobileClientController<Home = unknown>(
     // Persist the newly selected active account BEFORE retiring the previous
     // session lifecycle or stopping its push listeners, and retain the
     // returned list so activeAccountId and session are committed atomically.
+    const activationStartOwner = startLifecycleEpoch;
+    const previousVisibleActiveId = state.activeAccountId;
     let committedList: MobileAccountList | undefined;
     if (activationOptions.activateAccountId) {
       try {
@@ -969,23 +1783,64 @@ export function createMobileClientController<Home = unknown>(
         return { outcome: "failed" };
       }
       if (!committedList || !ownsActivation()) {
+        const canRollbackSupersededSwitch = () =>
+          activationStartOwner === startLifecycleEpoch &&
+          expectedEpoch === sessionLifecycleEpoch &&
+          state.activeAccountId === previousVisibleActiveId;
+        if (
+          committedList &&
+          previousVisibleActiveId &&
+          previousVisibleActiveId !== activationOptions.activateAccountId &&
+          canRollbackSupersededSwitch()
+        ) {
+          // Our storage write committed before another attempt superseded us;
+          // reconcile persisted activeAccountId back to the visible active
+          // account only within the same lifecycle/start epoch.
+          await enqueueSessionStorageOperation(async () => {
+            if (!canRollbackSupersededSwitch()) return;
+            const persisted = await loadAccountList();
+            if (!canRollbackSupersededSwitch()) return;
+            if (
+              persisted.activeId === activationOptions.activateAccountId &&
+              persisted.accounts.some((row) => row.id === previousVisibleActiveId)
+            ) {
+              await setActiveMobileAccount({
+                adapter: options.adapter,
+                nativeBridge: options.nativeBridge,
+                accountId: previousVisibleActiveId,
+              });
+            }
+          }).catch(() => undefined);
+        }
         return { outcome: "superseded" };
       }
     }
 
     const previousSession = state.session;
     const previousPushRegistration = state.pushRegistration;
+    const previousPushGeneration = pushRegistrationGeneration;
     const replacedSession = Boolean(previousSession);
-    const epoch = invalidateSessionLifecycle();
-    const stillActiveCommit = () =>
-      epoch === sessionLifecycleEpoch && attempt === sessionActivationAttempt;
+    const epoch = invalidateSessionLifecycle(
+      activationOptions.unlockAttemptEpoch,
+    );
+    activeSessionCommitEpoch = epoch;
+    const stillActiveCommit = () => epoch === sessionLifecycleEpoch;
     pendingActivatingAccountId = activationOptions.activateAccountId;
     try {
       await stopPushEventListeners();
       if (!stillActiveCommit()) return { outcome: "superseded" };
 
-      if (previousSession && previousPushRegistration) {
-        await unregisterPushBestEffort(previousSession, previousPushRegistration);
+      if (replacedSession) {
+        await enqueuePushOperation(async () => {
+          if (previousSession && previousPushRegistration) {
+            await unregisterPusherIfUnowned(
+              previousSession,
+              previousPushRegistration,
+              previousPushGeneration,
+            );
+          }
+          await flushOrphanedDeferredPushers();
+        });
         if (!stillActiveCommit()) return { outcome: "superseded" };
       }
       const knownHosts = await rememberKnownHost(session);
@@ -1037,12 +1892,33 @@ export function createMobileClientController<Home = unknown>(
         await clearPendingRetryHandoff();
         if (!stillActiveCommit()) return { outcome: "superseded" };
       }
-      if (activationOptions.invalidateConnectOnCommit && !preservePendingConnect) {
-        connectionEpoch += 1;
+      const shouldInvalidateConnect =
+        Boolean(activationOptions.invalidateConnectOnCommit) &&
+        !preservePendingConnect &&
+        (activationOptions.expectedExternalConnectionEpoch === undefined ||
+          activationOptions.expectedExternalConnectionEpoch ===
+            externalConnectionEpoch) &&
+        (activationOptions.expectedSignInOperationEpoch === undefined ||
+          activationOptions.expectedSignInOperationEpoch ===
+            signInOperationEpoch);
+      if (shouldInvalidateConnect) {
+        advanceConnectionEpoch(
+          activationOptions.fromStartupDrain ? "startup-drain" : "external",
+        );
         signInOperationEpoch += 1;
         connectionAbortController?.abort();
         connectionAbortController = undefined;
       }
+      if (activeSessionCommitEpoch === epoch) {
+        activeSessionCommitEpoch = undefined;
+      }
+      const hasNewerInFlightSignIn =
+        activationOptions.expectedSignInOperationEpoch !== undefined &&
+        activationOptions.expectedSignInOperationEpoch !==
+          signInOperationEpoch &&
+        activeSignInEpoch !== undefined &&
+        activeSignInEpoch === signInOperationEpoch &&
+        !shouldInvalidateConnect;
       publish({
         session,
         knownHosts,
@@ -1066,8 +1942,10 @@ export function createMobileClientController<Home = unknown>(
               connectionError: undefined,
             }
           : {}),
-        ...(preservePendingConnect ? {} : { addingAccount: false }),
-        signInLoading: false,
+        ...(preservePendingConnect || hasNewerInFlightSignIn
+          ? {}
+          : { addingAccount: false }),
+        ...(hasNewerInFlightSignIn ? {} : { signInLoading: false }),
         lockedSession: undefined,
         unlockLoading: false,
         lastPushNotification: undefined,
@@ -1083,6 +1961,9 @@ export function createMobileClientController<Home = unknown>(
         status: message,
       });
     } finally {
+      if (activeSessionCommitEpoch === epoch) {
+        activeSessionCommitEpoch = undefined;
+      }
       if (
         activationOptions.activateAccountId &&
         pendingActivatingAccountId === activationOptions.activateAccountId
@@ -1107,8 +1988,17 @@ export function createMobileClientController<Home = unknown>(
     return { outcome: "activated" };
   }
 
-  function invalidateSessionLifecycle(): number {
+  function invalidateSessionLifecycle(keepUnlockEpoch?: number): number {
     sessionLifecycleEpoch += 1;
+    pushRegistrationGeneration += 1;
+    releaseAllSharedPushOwnership();
+    if (
+      keepUnlockEpoch === undefined ||
+      keepUnlockEpoch !== unlockOperationEpoch
+    ) {
+      unlockOperationEpoch += 1;
+      activeUnlockEpoch = undefined;
+    }
     return sessionLifecycleEpoch;
   }
 
@@ -1301,18 +2191,235 @@ export function createMobileClientController<Home = unknown>(
     ]);
   }
 
+  async function reapplyActivePushRegistration(
+    targetSession: MobileSession,
+    targetRegistration: MobilePushRegistration,
+    expectedEpoch: number,
+    readyStatus = copy.pushReadyStatus,
+  ): Promise<
+    | { readonly outcome: "committed" | "timed-out" | "stale"; readonly generation: number }
+    | { readonly outcome: "failed"; readonly generation: number; readonly error: unknown }
+  > {
+    const active = currentMatchingSession(targetSession, expectedEpoch);
+    if (!active || !options.registerPush) {
+      return { outcome: "stale", generation: pushRegistrationGeneration };
+    }
+    const repairGen = ++pushRegistrationGeneration;
+    const key = pushOwnershipKey(active, targetRegistration);
+    beginPendingPusher(active, targetRegistration, repairGen, expectedEpoch);
+    const clearStaleReadyIfOwned = (statusMessage: string) => {
+      if (
+        repairGen !== pushRegistrationGeneration ||
+        !currentMatchingSession(targetSession, expectedEpoch)
+      ) {
+        return;
+      }
+      const entry = pusherOwnership.get(key);
+      if (
+        entry &&
+        entry.committedEpoch === expectedEpoch &&
+        entry.committedGen !== undefined &&
+        entry.committedGen <= repairGen
+      ) {
+        entry.committedGen = undefined;
+        entry.committedEpoch = undefined;
+        prunePusherEntry(key);
+      }
+      releaseSharedPushOwnershipIfIdle(key);
+      const clearsCurrentToken =
+        state.pushRegistration &&
+        pushOwnershipKey(active, state.pushRegistration) === key;
+      publish({
+        ...(clearsCurrentToken ? { pushRegistration: undefined } : {}),
+        pushStatus: statusMessage,
+      });
+    };
+    const repairPromise = Promise.resolve().then(() =>
+      options.registerPush!({
+        session: active,
+        registration: targetRegistration,
+      }),
+    );
+    const repairResult = await settleWithinResult(
+      repairPromise,
+      signOutCleanupTimeoutMs,
+    );
+    if (repairResult.status === "timed-out") {
+      clearStaleReadyIfOwned(
+        mobileErrorMessage(
+          new Error("Host push registration timed out."),
+          copy.pushFailedStatus,
+        ),
+      );
+      void repairPromise.then(
+        () => {
+          void enqueuePushOperation(async () => {
+            if (
+              repairGen === pushRegistrationGeneration &&
+              currentMatchingSession(targetSession, expectedEpoch)
+            ) {
+              if (
+                consumePendingNeedsReapply(
+                  active,
+                  targetRegistration,
+                  repairGen,
+                )
+              ) {
+                clearPendingPusherAttempt(
+                  active,
+                  targetRegistration,
+                  repairGen,
+                );
+                await reapplyActivePushRegistration(
+                  active,
+                  targetRegistration,
+                  expectedEpoch,
+                  readyStatus,
+                );
+                return;
+              }
+              commitPusherOwnership(
+                active,
+                targetRegistration,
+                repairGen,
+                expectedEpoch,
+              );
+              publish({
+                pushRegistration: targetRegistration,
+                pushStatus: readyStatus,
+              });
+              await flushOrphanedDeferredPushers();
+              return;
+            }
+            await handleStalePusherSuccess(
+              active,
+              targetRegistration,
+              repairGen,
+            );
+          });
+        },
+        (error) => {
+          void enqueuePushOperation(async () => {
+            await handleFailedPusherAttempt(
+              active,
+              targetRegistration,
+              repairGen,
+            );
+            clearStaleReadyIfOwned(
+              mobileErrorMessage(error, copy.pushFailedStatus),
+            );
+          });
+        },
+      );
+      return { outcome: "timed-out", generation: repairGen };
+    }
+    if (repairResult.status === "rejected") {
+      await handleFailedPusherAttempt(active, targetRegistration, repairGen);
+      clearStaleReadyIfOwned(
+        mobileErrorMessage(repairResult.reason, copy.pushFailedStatus),
+      );
+      return {
+        outcome: "failed",
+        generation: repairGen,
+        error: repairResult.reason,
+      };
+    }
+    if (
+      repairGen !== pushRegistrationGeneration ||
+      !currentMatchingSession(targetSession, expectedEpoch)
+    ) {
+      await handleStalePusherSuccess(active, targetRegistration, repairGen);
+      return { outcome: "stale", generation: repairGen };
+    }
+    if (consumePendingNeedsReapply(active, targetRegistration, repairGen)) {
+      clearPendingPusherAttempt(active, targetRegistration, repairGen);
+      return await reapplyActivePushRegistration(
+        active,
+        targetRegistration,
+        expectedEpoch,
+        readyStatus,
+      );
+    }
+    commitPusherOwnership(
+      active,
+      targetRegistration,
+      repairGen,
+      expectedEpoch,
+    );
+    publish({
+      pushRegistration: targetRegistration,
+      pushStatus: readyStatus,
+    });
+    await flushOrphanedDeferredPushers();
+    return { outcome: "committed", generation: repairGen };
+  }
+
   async function unregisterPushBestEffort(
     session: MobileSession,
     registration: MobilePushRegistration,
+    deleteGen = pushRegistrationGeneration,
   ) {
     if (!options.unregisterPush) return;
     try {
-      await settleWithin(
-        Promise.resolve()
-          .then(() => options.unregisterPush!({ session, registration }))
-          .catch(() => undefined),
+      let unregSucceeded = false;
+      const unregPromise = Promise.resolve()
+        .then(async () => {
+          await options.unregisterPush!({ session, registration });
+          unregSucceeded = true;
+        })
+        .catch(() => undefined);
+      const result = await settleWithinResult(
+        unregPromise,
         signOutCleanupTimeoutMs,
       );
+      if (result.status === "timed-out") {
+        void unregPromise.then(() => {
+          if (!unregSucceeded) return;
+          const key = pushOwnershipKey(session, registration);
+          notifyOtherSharedPushOwnersOfDelete(
+            pushOwnerScope,
+            key,
+            controllerPushOwnerId,
+          );
+          void enqueuePushOperation(async () => {
+            const entry = pusherOwnership.get(key);
+            if (!entry || !options.registerPush) return;
+            // If a newer registration for the active session is already in
+            // flight, mark it to re-apply before reporting ready rather than
+            // letting this late DELETE leave the host unregistered.
+            if (markActivePendingPushersForReapply(entry, deleteGen)) {
+              return;
+            }
+            if (
+              entry.committedGen === undefined ||
+              entry.committedGen <= deleteGen ||
+              !isPusherActivelyCommitted(key, entry) ||
+              !state.session ||
+              !state.pushRegistration
+            ) {
+              return;
+            }
+            if (entry.committedGen !== pushRegistrationGeneration) {
+              // A newer registration attempt (e.g. a rotated token) already
+              // superseded this committed generation; drop the now-deleted
+              // registration without stealing the global generation counter.
+              entry.committedGen = undefined;
+              entry.committedEpoch = undefined;
+              prunePusherEntry(key);
+              publish({ pushRegistration: undefined });
+              return;
+            }
+            // A timed-out DELETE settled on the host after a newer registration
+            // for the same pusher already committed; re-apply with full
+            // generation tracking so late completion after sign-out cleans up.
+            await reapplyActivePushRegistration(
+              state.session,
+              state.pushRegistration,
+              sessionLifecycleEpoch,
+            );
+          });
+        });
+      }
     } catch {
       // A failed cleanup must not restore or roll back a newer lifecycle.
       // Provider rejection and host retention remain the final backstop.
@@ -1527,7 +2634,12 @@ export function createMobileClientController<Home = unknown>(
     session: MobileSession,
     epoch = sessionLifecycleEpoch,
   ) {
-    if (epoch !== sessionLifecycleEpoch) return undefined;
+    if (
+      epoch !== sessionLifecycleEpoch ||
+      activeSessionCommitEpoch === sessionLifecycleEpoch
+    ) {
+      return undefined;
+    }
     const current = state.session;
     if (
       !current ||
@@ -1579,17 +2691,29 @@ export function createMobileClientController<Home = unknown>(
       const current = currentMatchingSession(session, epoch);
       if (!current || !options.registerPush) return;
       const previousRegistration = state.pushRegistration;
+      const regGen = ++pushRegistrationGeneration;
+      let activeRegGen = regGen;
+      const existingRefreshEntry = pusherOwnership.get(
+        pushOwnershipKey(current, registration),
+      );
       if (
         previousRegistration &&
-        samePushRegistration(previousRegistration, registration)
+        samePushRegistration(previousRegistration, registration) &&
+        (!existingRefreshEntry ||
+          existingRefreshEntry.pendingNeedsReapply.size === 0)
       ) {
+        commitPusherOwnership(current, registration, regGen, epoch);
         publish({ pushStatus: copy.pushTokenRefreshedStatus });
+        await flushOrphanedDeferredPushers();
         return;
       }
       publish({
         pushLoading: true,
         pushStatus: copy.pushRegisteringStatus,
       });
+      beginPendingPusher(current, registration, regGen, epoch);
+      let pendingRegistration: MobilePushRegistration | undefined = registration;
+      let timedOutInFlight = false;
       try {
         const refreshRegPromise = options.registerPush({
           session: current,
@@ -1600,49 +2724,141 @@ export function createMobileClientController<Home = unknown>(
           signOutCleanupTimeoutMs,
         );
         if (refreshRegResult.status === "timed-out") {
-          void refreshRegPromise
-            .then(() => {
-              if (currentMatchingSession(session, epoch)) {
-                publish({
-                  pushRegistration: registration,
-                  pushStatus: copy.pushTokenRefreshedStatus,
-                });
-              } else {
-                void unregisterPushBestEffort(current, registration);
-              }
-            })
-            .catch(() => undefined);
+          timedOutInFlight = true;
+          void refreshRegPromise.then(
+            () => {
+              void enqueuePushOperation(async () => {
+                if (
+                  regGen === pushRegistrationGeneration &&
+                  currentMatchingSession(session, epoch)
+                ) {
+                  const activePrevious = state.pushRegistration;
+                  if (
+                    activePrevious &&
+                    pushOwnershipKey(current, activePrevious) !==
+                      pushOwnershipKey(current, registration)
+                  ) {
+                    await unregisterPusherIfUnowned(
+                      current,
+                      activePrevious,
+                      regGen,
+                    );
+                    if (
+                      regGen !== pushRegistrationGeneration ||
+                      !currentMatchingSession(session, epoch)
+                    ) {
+                      await handleStalePusherSuccess(
+                        current,
+                        registration,
+                        regGen,
+                      );
+                      return;
+                    }
+                    if (state.pushRegistration === activePrevious) {
+                      publish({ pushRegistration: undefined });
+                    }
+                  }
+                  if (
+                    consumePendingNeedsReapply(current, registration, regGen)
+                  ) {
+                    clearPendingPusherAttempt(current, registration, regGen);
+                    await reapplyActivePushRegistration(
+                      current,
+                      registration,
+                      epoch,
+                      copy.pushTokenRefreshedStatus,
+                    );
+                    return;
+                  }
+                  commitPusherOwnership(current, registration, regGen, epoch);
+                  publish({
+                    pushRegistration: registration,
+                    pushStatus: copy.pushTokenRefreshedStatus,
+                  });
+                  await flushOrphanedDeferredPushers();
+                  return;
+                }
+                await handleStalePusherSuccess(current, registration, regGen);
+              });
+            },
+            () => {
+              void enqueuePushOperation(async () => {
+                await handleFailedPusherAttempt(current, registration, regGen);
+              });
+            },
+          );
           throw new Error("Push token refresh registration timed out.");
         }
         if (refreshRegResult.status === "rejected") {
           throw refreshRegResult.reason;
         }
-        if (!currentMatchingSession(session, epoch)) {
-          await unregisterPushBestEffort(current, registration);
+        if (
+          regGen !== pushRegistrationGeneration ||
+          !currentMatchingSession(session, epoch)
+        ) {
+          await handleStalePusherSuccess(current, registration, regGen);
           return;
         }
         if (
           previousRegistration &&
-          !samePushRegistration(previousRegistration, registration)
+          pushOwnershipKey(current, previousRegistration) !==
+            pushOwnershipKey(current, registration)
         ) {
-          await unregisterPushBestEffort(current, previousRegistration);
-          if (!currentMatchingSession(session, epoch)) {
-            await unregisterPushBestEffort(current, registration);
+          await unregisterPusherIfUnowned(current, previousRegistration, regGen);
+          if (
+            regGen !== pushRegistrationGeneration ||
+            !currentMatchingSession(session, epoch)
+          ) {
+            await handleStalePusherSuccess(current, registration, regGen);
             return;
           }
+          if (state.pushRegistration === previousRegistration) {
+            publish({ pushRegistration: undefined });
+          }
         }
+        if (consumePendingNeedsReapply(current, registration, regGen)) {
+          clearPendingPusherAttempt(current, registration, regGen);
+          pendingRegistration = undefined;
+          const repaired = await reapplyActivePushRegistration(
+            current,
+            registration,
+            epoch,
+            copy.pushTokenRefreshedStatus,
+          );
+          activeRegGen = repaired.generation;
+          if (repaired.outcome === "timed-out") {
+            timedOutInFlight = true;
+            throw new Error("Push token refresh registration timed out.");
+          }
+          if (repaired.outcome === "failed") {
+            throw repaired.error;
+          }
+          await flushOrphanedDeferredPushers();
+          return;
+        }
+        commitPusherOwnership(current, registration, regGen, epoch);
         publish({
           pushRegistration: registration,
           pushStatus: copy.pushTokenRefreshedStatus,
         });
+        await flushOrphanedDeferredPushers();
       } catch (error) {
-        if (currentMatchingSession(session, epoch)) {
+        if (pendingRegistration && !timedOutInFlight) {
+          await handleFailedPusherAttempt(current, pendingRegistration, regGen);
+        }
+        if (
+          activeRegGen === pushRegistrationGeneration &&
+          currentMatchingSession(session, epoch)
+        ) {
           publish({
             pushStatus: mobileErrorMessage(error, copy.pushFailedStatus),
           });
         }
       } finally {
-        if (currentMatchingSession(session, epoch)) {
+        if (
+          activeRegGen === pushRegistrationGeneration &&
+          currentMatchingSession(session, epoch)
+        ) {
           publish({ pushLoading: false });
         }
       }
@@ -1838,6 +3054,7 @@ export function createMobileClientController<Home = unknown>(
   async function openRoutePayload(
     route: MobileRoutePayload,
     originatingSessionEpoch = sessionLifecycleEpoch,
+    fromStartupDrain = false,
   ) {
     const routeEpoch = ++routeOperationEpoch;
     const current = state.session;
@@ -1898,8 +3115,12 @@ export function createMobileClientController<Home = unknown>(
       // the host is shown as discovered instead, so the user chooses to switch
       // or sign in, and the route opens once that account is active.
       if (saved && current && !options.adapter.confirmRouteAccountSwitch) {
+        const routeExternalEpoch = externalConnectionEpoch;
         publish({ pendingRoute: route, status: copy.routePendingStatus });
-        await controller.switchAccount(saved.id);
+        await switchAccountInternal(saved.id, {
+          fromStartupDrain,
+          expectedExternalConnectionEpoch: routeExternalEpoch,
+        });
         return;
       }
       publish({
@@ -1907,7 +3128,13 @@ export function createMobileClientController<Home = unknown>(
         connectInput: route.hostUrl,
         status: copy.routePendingStatus,
       });
-      const outcome = await connectToInput(route.hostUrl, true);
+      const outcome = await connectToInput(
+        route.hostUrl,
+        true,
+        {},
+        false,
+        fromStartupDrain,
+      );
       if (routeEpoch !== routeOperationEpoch) return;
       if (outcome === "failed") {
         // The host could not be reached, so there is nothing to confirm or
@@ -2023,8 +3250,11 @@ export function createMobileClientController<Home = unknown>(
       readonly explicitRetry?: boolean;
     } = {},
     updateConnectInputFromHost = false,
+    fromStartupDrain = false,
   ): Promise<"discovered" | "already-connected" | "failed" | "superseded"> {
-    const connectEpoch = ++connectionEpoch;
+    const connectEpoch = advanceConnectionEpoch(
+      fromStartupDrain ? "startup-drain" : "external",
+    );
     signInOperationEpoch += 1;
     if (!preservePendingRoute) {
       routeOperationEpoch += 1;
@@ -2325,9 +3555,20 @@ export function createMobileClientController<Home = unknown>(
   ) {
     const wasLocked = Boolean(state.lockedSession && !state.session);
     const currentPushRegistration = state.pushRegistration;
+    const pushGenBeforeSignOut = pushRegistrationGeneration;
     const startOwner = startLifecycleEpoch;
     void clearPendingRetryHandoff();
-    connectionEpoch += 1;
+    handoffLaunchGeneration += 1;
+    const cancelledHandoffNonce = pendingHandoffNonce?.nonce;
+    const cancelHandoffSequence = globalHandoffSaveSequence;
+    rememberConsumedHandoffNonce(cancelledHandoffNonce);
+    pendingHandoffNonce = undefined;
+    const handoffNonceCleanup = clearPendingHandoffNonce(
+      cancelledHandoffNonce,
+      cancelHandoffSequence,
+    );
+    signOutGeneration += 1;
+    advanceConnectionEpoch();
     signInOperationEpoch += 1;
     routeOperationEpoch += 1;
     launchDispatchGeneration += 1;
@@ -2363,8 +3604,13 @@ export function createMobileClientController<Home = unknown>(
     const pushCleanup = enqueuePushOperation(async () => {
       await Promise.allSettled([
         currentSession && currentPushRegistration
-          ? unregisterPushBestEffort(currentSession, currentPushRegistration)
+          ? unregisterPusherIfUnowned(
+              currentSession,
+              currentPushRegistration,
+              pushGenBeforeSignOut,
+            )
           : Promise.resolve(),
+        flushOrphanedDeferredPushers(),
         unregisterNativePushBestEffort(),
       ]);
     });
@@ -2404,7 +3650,12 @@ export function createMobileClientController<Home = unknown>(
         status: mobileErrorMessage(error, copy.signOutFailedStatus),
       });
       await settleWithin(
-        Promise.allSettled([listenerCleanup, pushCleanup, revocation]),
+        Promise.allSettled([
+          listenerCleanup,
+          pushCleanup,
+          revocation,
+          handoffNonceCleanup,
+        ]),
         signOutCleanupTimeoutMs,
       );
       throw error;
@@ -2412,7 +3663,12 @@ export function createMobileClientController<Home = unknown>(
     publish({ ...accountListState(list), status: copy.signedOutStatus });
     notifyAccountScopesRetired(retired, "signed-out");
     await settleWithin(
-      Promise.allSettled([listenerCleanup, pushCleanup, revocation]),
+      Promise.allSettled([
+        listenerCleanup,
+        pushCleanup,
+        revocation,
+        handoffNonceCleanup,
+      ]),
       signOutCleanupTimeoutMs,
     );
     // Continue with the most recently used remaining account only when this
@@ -2434,6 +3690,291 @@ export function createMobileClientController<Home = unknown>(
     }
   }
 
+  async function switchAccountInternal(
+    accountId: string,
+    switchOptions: {
+      readonly fromStartupDrain?: boolean;
+      readonly expectedExternalConnectionEpoch?: number;
+    } = {},
+  ) {
+    const switchAttempt = ++sessionActivationAttempt;
+    const switchStartOwner = startLifecycleEpoch;
+    const switchExpectedExternalConnectionEpoch =
+      switchOptions.expectedExternalConnectionEpoch ?? externalConnectionEpoch;
+    const switchExpectedSignInEpoch = signInOperationEpoch;
+    if (
+      accountId === state.activeAccountId &&
+      activeSessionCommitEpoch !== sessionLifecycleEpoch &&
+      (pendingActivatingAccountId === undefined ||
+        pendingActivatingAccountId === accountId) &&
+      (state.session || state.lockedSession)
+    ) {
+      advanceConnectionEpoch(
+        switchOptions.fromStartupDrain ? "startup-drain" : "external",
+      );
+      signInOperationEpoch += 1;
+      connectionAbortController?.abort();
+      connectionAbortController = undefined;
+      publish({
+        addingAccount: false,
+        discovery: undefined,
+        connectPayload: undefined,
+        roundtripVerified: false,
+        signInLoading: false,
+      });
+      // Reconcile persisted activeAccountId in case an earlier superseded
+      // switch had already queued or completed a storage write for another row.
+      await enqueueSessionStorageOperation(async () => {
+        if (
+          switchAttempt !== sessionActivationAttempt ||
+          state.activeAccountId !== accountId
+        ) {
+          return;
+        }
+        const persisted = await loadAccountList();
+        if (
+          persisted.activeId !== accountId &&
+          persisted.accounts.some((row) => row.id === accountId)
+        ) {
+          const restored = await setActiveMobileAccount({
+            adapter: options.adapter,
+            nativeBridge: options.nativeBridge,
+            accountId,
+          });
+          if (
+            switchAttempt === sessionActivationAttempt &&
+            state.activeAccountId === accountId
+          ) {
+            publish(accountListState(restored));
+          }
+        }
+      }).catch(() => undefined);
+      return;
+    }
+    const switchEpoch = sessionLifecycleEpoch;
+    const ownsSwitch = () =>
+      switchEpoch === sessionLifecycleEpoch &&
+      switchAttempt === sessionActivationAttempt;
+    let target: MobileSession | undefined;
+    try {
+      const loaded = await readMobileAccountSessionWithRetirement({
+        adapter: options.adapter,
+        nativeBridge: options.nativeBridge,
+        accountId,
+      });
+      if (loaded.retired) notifyAccountScopesRetired([loaded.retired], "session-invalidated");
+      if (loaded.failure) throw loaded.failure.error;
+      target = loaded.session;
+    } catch (error) {
+      if (ownsSwitch()) {
+        publish({
+          ...accountListState(await loadAccountList()),
+          status: mobileErrorMessage(error, copy.accountMissingStatus),
+        });
+      }
+      return;
+    }
+    if (!ownsSwitch()) return;
+    if (!target) {
+      publish({
+        ...accountListState(await loadAccountList()),
+        status: copy.accountMissingStatus,
+      });
+      return;
+    }
+    // The app-wide lock still applies: a locked app stays locked and the
+    // unlock opens the account just chosen.
+    if (state.lockedSession && !state.session) {
+      const previousVisibleActiveId = state.activeAccountId;
+      let list: MobileAccountList | undefined;
+      try {
+        list = await enqueueSessionStorageOperation(async () => {
+          if (!ownsSwitch()) return undefined;
+          return await setActiveMobileAccount({
+            adapter: options.adapter,
+            nativeBridge: options.nativeBridge,
+            accountId,
+          });
+        });
+      } catch (error) {
+        if (ownsSwitch()) {
+          const visibleActiveId = state.activeAccountId;
+          if (visibleActiveId) {
+            await enqueueSessionStorageOperation(async () => {
+              if (!ownsSwitch() || state.activeAccountId !== visibleActiveId) {
+                return;
+              }
+              const persisted = await loadAccountList();
+              if (
+                persisted.activeId !== visibleActiveId &&
+                persisted.accounts.some((row) => row.id === visibleActiveId)
+              ) {
+                await setActiveMobileAccount({
+                  adapter: options.adapter,
+                  nativeBridge: options.nativeBridge,
+                  accountId: visibleActiveId,
+                });
+              }
+            }).catch(() => undefined);
+          }
+          const currentList = await loadAccountList();
+          publish({
+            accounts: currentList.accounts,
+            activeAccountId: visibleActiveId,
+            status: mobileErrorMessage(error, copy.accountMissingStatus),
+          });
+        }
+        return;
+      }
+      if (!list || !ownsSwitch()) {
+        const canRollbackSupersededSwitch = () =>
+          switchStartOwner === startLifecycleEpoch &&
+          switchEpoch === sessionLifecycleEpoch &&
+          state.activeAccountId === previousVisibleActiveId;
+        if (
+          list &&
+          previousVisibleActiveId &&
+          previousVisibleActiveId !== accountId &&
+          canRollbackSupersededSwitch()
+        ) {
+          await enqueueSessionStorageOperation(async () => {
+            if (!canRollbackSupersededSwitch()) return;
+            const persisted = await loadAccountList();
+            if (!canRollbackSupersededSwitch()) return;
+            if (
+              persisted.activeId === accountId &&
+              persisted.accounts.some(
+                (row) => row.id === previousVisibleActiveId,
+              )
+            ) {
+              await setActiveMobileAccount({
+                adapter: options.adapter,
+                nativeBridge: options.nativeBridge,
+                accountId: previousVisibleActiveId,
+              });
+            }
+          }).catch(() => undefined);
+        }
+        return;
+      }
+      invalidateSessionLifecycle();
+      advanceConnectionEpoch(
+        switchOptions.fromStartupDrain ? "startup-drain" : "external",
+      );
+      signInOperationEpoch += 1;
+      connectionAbortController?.abort();
+      connectionAbortController = undefined;
+      publish({
+        ...accountListState(list),
+        addingAccount: false,
+        discovery: undefined,
+        connectPayload: undefined,
+        connectionRetryHost: undefined,
+        connectionError: undefined,
+        roundtripVerified: false,
+        signInLoading: false,
+        unlockLoading: false,
+        home: undefined,
+        homeStatus: "",
+        lockedSession: target,
+        status: copy.sessionLockedStatus,
+      });
+      return;
+    }
+    // Prepare and refresh the target before committing activeAccountId or
+    // clearing the current session/home, so a transient refresh failure
+    // leaves the active account coherent.
+    const hadActiveSession = Boolean(state.session);
+    await activateSession(
+      target,
+      copy.accountSwitchedStatus,
+      switchEpoch,
+      {
+        activateAccountId: accountId,
+        expectedAttempt: switchAttempt,
+        keepActiveSessionOnFailure: hadActiveSession,
+        invalidateConnectOnCommit: true,
+        fromStartupDrain: switchOptions.fromStartupDrain,
+        expectedExternalConnectionEpoch: switchExpectedExternalConnectionEpoch,
+        expectedSignInOperationEpoch: switchExpectedSignInEpoch,
+      },
+    );
+  }
+
+  async function handleLaunchPayloadInternal(
+    payload: string,
+    fromStartupDrain: boolean,
+  ) {
+    if (!fromStartupDrain) {
+      externalConnectionEpoch += 1;
+    }
+    const dispatchGeneration = ++launchDispatchGeneration;
+    const originatingSessionEpoch = sessionLifecycleEpoch;
+    if (
+      isOidcCallbackPayloadForAdapter(payload, options.adapter) ||
+      (isOidcCallbackPayload(payload) &&
+        (await matchesPendingMobileAuthRedirect({
+          adapter: options.adapter,
+          nativeBridge: options.nativeBridge,
+          callbackUrl: payload,
+        })))
+    ) {
+      if (dispatchGeneration !== launchDispatchGeneration) return;
+      await controller.completeSignIn(payload);
+      return;
+    }
+    if (dispatchGeneration !== launchDispatchGeneration) return;
+    if (
+      isTakosumiConnectCallbackUrl(payload, {
+        mobileScheme: options.adapter.mobileScheme,
+        allowedCallbackOrigins: allowedConnectCallbackOrigins,
+      })
+    ) {
+      await connectToInput(
+        payload,
+        false,
+        {
+          expectedScheme: options.adapter.mobileScheme,
+          strictCallback: true,
+          allowedCallbackOrigins: allowedConnectCallbackOrigins,
+          allowLoopbackHost: options.allowLoopbackConnectCallback,
+        },
+        true,
+        fromStartupDrain,
+      );
+      return;
+    }
+    try {
+      const route = parseMobileRouteInput(payload, options.adapter);
+      if (route) {
+        await openRoutePayload(
+          route,
+          originatingSessionEpoch,
+          fromStartupDrain,
+        );
+        return;
+      }
+    } catch (error) {
+      if (dispatchGeneration === launchDispatchGeneration) {
+        publish({
+          status: mobileErrorMessage(error, copy.routeFailedStatus),
+        });
+      }
+      return;
+    }
+    await connectToInput(
+      payload,
+      false,
+      {
+        expectedScheme: options.adapter.mobileScheme,
+        allowedCallbackOrigins: allowedConnectCallbackOrigins,
+        allowLoopbackHost: options.allowLoopbackConnectCallback,
+      },
+      true,
+      fromStartupDrain,
+    );
+  }
+
   const controller: MobileClientController<Home> = {
     actions,
     getState() {
@@ -2448,7 +3989,7 @@ export function createMobileClientController<Home = unknown>(
     },
     setConnectInput(input) {
       void clearPendingRetryHandoff();
-      connectionEpoch += 1;
+      advanceConnectionEpoch();
       signInOperationEpoch += 1;
       connectionAbortController?.abort();
       connectionAbortController = undefined;
@@ -2470,9 +4011,33 @@ export function createMobileClientController<Home = unknown>(
       let acceptingPayloads = true;
       let bufferingStartupPayloads = true;
       let startupSettling = true;
-      const bufferedStartupPayloads: string[] = [];
-      const seenStartupPayloads = new Set<string>();
+      const startSignOutGeneration = signOutGeneration;
+      const startExternalConnectionEpoch = externalConnectionEpoch;
+      const startActivationAttempt = sessionActivationAttempt;
+      const bufferedStartupPayloads: Array<{
+        readonly payload: string;
+        readonly signOutGeneration: number;
+        readonly connectionEpoch: number;
+      }> = [];
+      let activeDrainingEntry:
+        | {
+            readonly payload: string;
+            readonly signOutGeneration: number;
+            readonly connectionEpoch: number;
+          }
+        | undefined;
+      const seenBufferedKeys = new Set<string>();
+      const dedupedStartupPayloads = new Map<string, number>();
       const startEpoch = sessionLifecycleEpoch;
+      if (state.unlockLoading) {
+        publish({ unlockLoading: false });
+      }
+      const isBufferedEntryCurrent = (entry: {
+        readonly signOutGeneration: number;
+        readonly connectionEpoch: number;
+      }) =>
+        entry.signOutGeneration === signOutGeneration &&
+        entry.connectionEpoch === externalConnectionEpoch;
       try {
         // An unconfirmed cleanup still owns its listener: finish or refuse
         // it before registering another, so a retry never holds two live
@@ -2486,16 +4051,37 @@ export function createMobileClientController<Home = unknown>(
               (payload) => {
                 if (!ownsStart() || !acceptingPayloads) return;
                 if (bufferingStartupPayloads) {
-                  if (!seenStartupPayloads.has(payload)) {
-                    seenStartupPayloads.add(payload);
-                    bufferedStartupPayloads.push(payload);
+                  const dedupeKey = `${signOutGeneration}:${externalConnectionEpoch}:${payload}`;
+                  if (!seenBufferedKeys.has(dedupeKey)) {
+                    seenBufferedKeys.add(dedupeKey);
+                    bufferedStartupPayloads.push({
+                      payload,
+                      signOutGeneration,
+                      connectionEpoch: externalConnectionEpoch,
+                    });
                   }
                   return;
                 }
                 // While startup background tasks (e.g. loadHome) are still
-                // settling, drop identical duplicate deliveries of the initial
-                // launch payload while allowing distinct live payloads through.
-                if (startupSettling && seenStartupPayloads.has(payload)) {
+                // settling, drop identical duplicate deliveries of any startup
+                // payload that was kept for the current sign-out generation,
+                // while allowing distinct live payloads through immediately.
+                const matchesActiveDraining =
+                  activeDrainingEntry !== undefined &&
+                  activeDrainingEntry.payload === payload &&
+                  activeDrainingEntry.signOutGeneration === signOutGeneration &&
+                  isBufferedEntryCurrent(activeDrainingEntry);
+                if (
+                  startupSettling &&
+                  (dedupedStartupPayloads.get(payload) === signOutGeneration ||
+                    matchesActiveDraining ||
+                    bufferedStartupPayloads.some(
+                      (queued) =>
+                        queued.payload === payload &&
+                        queued.signOutGeneration === signOutGeneration &&
+                        isBufferedEntryCurrent(queued),
+                    ))
+                ) {
                   return;
                 }
                 void controller.handleLaunchPayload(payload);
@@ -2533,16 +4119,26 @@ export function createMobileClientController<Home = unknown>(
               readonly backgroundTasks?: Promise<void>;
             }>
           | undefined;
-        if (startEpoch === sessionLifecycleEpoch && existingSession) {
-          if (await shouldLockRestoredSession(options, existingSession)) {
-            if (!ownsStart()) return;
-            publish({
-              lockedSession: existingSession,
-              status: copy.sessionLockedStatus,
-            });
-          } else {
-            if (!ownsStart()) return;
-            if (mobileSessionNeedsRefresh(existingSession)) {
+        if (
+          startEpoch === sessionLifecycleEpoch &&
+          startActivationAttempt === sessionActivationAttempt &&
+          existingSession
+        ) {
+          const shouldLock = await shouldLockRestoredSession(
+            options,
+            existingSession,
+          );
+          if (!ownsStart()) return;
+          if (
+            startEpoch === sessionLifecycleEpoch &&
+            startActivationAttempt === sessionActivationAttempt
+          ) {
+            if (shouldLock) {
+              publish({
+                lockedSession: existingSession,
+                status: copy.sessionLockedStatus,
+              });
+            } else if (mobileSessionNeedsRefresh(existingSession)) {
               // Do not block reading cold-launch connect/OIDC callbacks behind
               // a slow or failing network refresh of an older saved session.
               pendingRestoration = activateSession(
@@ -2579,10 +4175,20 @@ export function createMobileClientController<Home = unknown>(
         // refresh is pending/failing or home loading is still in flight.
         const initialPayload = await options.nativeBridge.getLaunchPayload();
         if (!ownsStart()) return;
-        if (initialPayload && !seenStartupPayloads.has(initialPayload)) {
-          seenStartupPayloads.add(initialPayload);
-          bufferedStartupPayloads.unshift(initialPayload);
+        if (initialPayload) {
+          const initialKey = `${startSignOutGeneration}:${startExternalConnectionEpoch}:${initialPayload}`;
+          if (!seenBufferedKeys.has(initialKey)) {
+            seenBufferedKeys.add(initialKey);
+            bufferedStartupPayloads.unshift({
+              payload: initialPayload,
+              signOutGeneration: startSignOutGeneration,
+              connectionEpoch: startExternalConnectionEpoch,
+            });
+          }
         }
+        // Stop buffering as soon as the initial launch payload is collected so
+        // live deep links arriving during async discovery dispatch immediately.
+        bufferingStartupPayloads = false;
         const awaitPendingRestoration = async () => {
           if (!pendingRestoration) return;
           const restoration = pendingRestoration;
@@ -2593,48 +4199,71 @@ export function createMobileClientController<Home = unknown>(
           }
         };
         let processedAnyStartupPayload = false;
-        // Keep startup buffering and deduplication active until all initial
-        // and duplicate live deliveries during startup have been drained.
         while (bufferedStartupPayloads.length > 0) {
           if (!ownsStart()) return;
-          const item = bufferedStartupPayloads.shift()!;
-          processedAnyStartupPayload = true;
-          const isOidcCallback =
-            isOidcCallbackPayloadForAdapter(item, options.adapter) ||
-            (isOidcCallbackPayload(item) &&
-              (await matchesPendingMobileAuthRedirect({
-                adapter: options.adapter,
-                nativeBridge: options.nativeBridge,
-                callbackUrl: item,
-              })));
-          if (!ownsStart()) return;
-          const isImmediateCallback =
-            isOidcCallback ||
-            isTakosumiConnectCallbackUrl(item, {
-              mobileScheme: options.adapter.mobileScheme,
-              allowedCallbackOrigins: allowedConnectCallbackOrigins,
-            });
-          if (isOidcCallback && pendingRestoration) {
-            // An explicit cold-launch OIDC callback takes precedence over a
-            // background refresh of an older saved session.
-            sessionActivationAttempt += 1;
-            pendingRestoration = undefined;
+          const entry = bufferedStartupPayloads.shift()!;
+          if (!isBufferedEntryCurrent(entry)) {
+            continue;
           }
-          if (!isImmediateCallback && pendingRestoration) {
-            await awaitPendingRestoration();
+          activeDrainingEntry = entry;
+          try {
+            const item = entry.payload;
+            const isOidcCallback =
+              isOidcCallbackPayloadForAdapter(item, options.adapter) ||
+              (isOidcCallbackPayload(item) &&
+                (await matchesPendingMobileAuthRedirect({
+                  adapter: options.adapter,
+                  nativeBridge: options.nativeBridge,
+                  callbackUrl: item,
+                })));
             if (!ownsStart()) return;
+            if (!isBufferedEntryCurrent(entry)) {
+              continue;
+            }
+            const isImmediateCallback =
+              isOidcCallback ||
+              isTakosumiConnectCallbackUrl(item, {
+                mobileScheme: options.adapter.mobileScheme,
+                allowedCallbackOrigins: allowedConnectCallbackOrigins,
+              });
+            if (isOidcCallback && pendingRestoration) {
+              // An explicit cold-launch OIDC callback takes precedence over a
+              // background refresh of an older saved session.
+              sessionActivationAttempt += 1;
+              pendingRestoration = undefined;
+            }
+            if (!isImmediateCallback && pendingRestoration) {
+              await awaitPendingRestoration();
+              if (!ownsStart()) return;
+              if (!isBufferedEntryCurrent(entry)) {
+                continue;
+              }
+            }
+            dedupedStartupPayloads.set(item, entry.signOutGeneration);
+            activeDrainingEntry = undefined;
+            processedAnyStartupPayload = true;
+            await handleLaunchPayloadInternal(item, true);
+          } finally {
+            if (activeDrainingEntry === entry) {
+              activeDrainingEntry = undefined;
+            }
           }
-          await controller.handleLaunchPayload(item);
         }
-        bufferingStartupPayloads = false;
         if (
           ownsStart() &&
           !processedAnyStartupPayload &&
+          signOutGeneration === startSignOutGeneration &&
+          externalConnectionEpoch === startExternalConnectionEpoch &&
           !state.discovery &&
           !pendingRetryHandoff
         ) {
           const restoredRetry = await restorePendingRetryHandoff();
-          if (ownsStart() && restoredRetry) {
+          if (
+            ownsStart() &&
+            restoredRetry &&
+            signOutGeneration === startSignOutGeneration &&
+            externalConnectionEpoch === startExternalConnectionEpoch
+          ) {
             publish({
               connectInput: restoredRetry.hostUrl,
               connectionRetryHost: restoredRetry.hostUrl,
@@ -2677,14 +4306,17 @@ export function createMobileClientController<Home = unknown>(
         }
         throw error;
       } finally {
+        activeDrainingEntry = undefined;
+        bufferingStartupPayloads = false;
         startupSettling = false;
       }
     },
     stop() {
       startLifecycleEpoch += 1;
+      handoffLaunchGeneration += 1;
       retryStorageGeneration += 1;
       pendingRetryHandoff = undefined;
-      connectionEpoch += 1;
+      advanceConnectionEpoch();
       signInOperationEpoch += 1;
       routeOperationEpoch += 1;
       launchDispatchGeneration += 1;
@@ -2692,6 +4324,10 @@ export function createMobileClientController<Home = unknown>(
       connectionAbortController?.abort();
       connectionAbortController = undefined;
       invalidateSessionLifecycle();
+      void enqueuePushOperation(() => flushOrphanedDeferredPushers());
+      if (state.unlockLoading || state.signInLoading) {
+        publish({ unlockLoading: false, signInLoading: false });
+      }
       // Custody is kept on a removal the callback would not confirm: the
       // failure propagates rather than reporting a stop that leaves a live
       // listener behind.
@@ -2714,65 +4350,7 @@ export function createMobileClientController<Home = unknown>(
       }
     },
     async handleLaunchPayload(payload) {
-      const dispatchGeneration = ++launchDispatchGeneration;
-      const originatingSessionEpoch = sessionLifecycleEpoch;
-      if (
-        isOidcCallbackPayloadForAdapter(payload, options.adapter) ||
-        (isOidcCallbackPayload(payload) &&
-          (await matchesPendingMobileAuthRedirect({
-            adapter: options.adapter,
-            nativeBridge: options.nativeBridge,
-            callbackUrl: payload,
-          })))
-      ) {
-        if (dispatchGeneration !== launchDispatchGeneration) return;
-        await controller.completeSignIn(payload);
-        return;
-      }
-      if (dispatchGeneration !== launchDispatchGeneration) return;
-      if (
-        isTakosumiConnectCallbackUrl(payload, {
-          mobileScheme: options.adapter.mobileScheme,
-          allowedCallbackOrigins: allowedConnectCallbackOrigins,
-        })
-      ) {
-        await connectToInput(
-          payload,
-          false,
-          {
-            expectedScheme: options.adapter.mobileScheme,
-            strictCallback: true,
-            allowedCallbackOrigins: allowedConnectCallbackOrigins,
-            allowLoopbackHost: options.allowLoopbackConnectCallback,
-          },
-          true,
-        );
-        return;
-      }
-      try {
-        const route = parseMobileRouteInput(payload, options.adapter);
-        if (route) {
-          await openRoutePayload(route, originatingSessionEpoch);
-          return;
-        }
-      } catch (error) {
-        if (dispatchGeneration === launchDispatchGeneration) {
-          publish({
-            status: mobileErrorMessage(error, copy.routeFailedStatus),
-          });
-        }
-        return;
-      }
-      await connectToInput(
-        payload,
-        false,
-        {
-          expectedScheme: options.adapter.mobileScheme,
-          allowedCallbackOrigins: allowedConnectCallbackOrigins,
-          allowLoopbackHost: options.allowLoopbackConnectCallback,
-        },
-        true,
-      );
+      await handleLaunchPayloadInternal(payload, false);
     },
     async connect() {
       const trimmed = state.connectInput.trim();
@@ -2793,7 +4371,7 @@ export function createMobileClientController<Home = unknown>(
         pendingRetryHandoff && sameHost(pendingRetryHandoff.hostUrl, hostUrl),
       );
       if (isRetry) {
-        connectionEpoch += 1;
+        advanceConnectionEpoch();
         signInOperationEpoch += 1;
         connectionAbortController?.abort();
         connectionAbortController = undefined;
@@ -2833,6 +4411,7 @@ export function createMobileClientController<Home = unknown>(
           ? input.hostCenterOrigin
           : state.hostCenterOriginOverride;
       const handoffNonce = createHandoffNonce();
+      const handoffSequence = registerPersistedHandoffNonceSequence(handoffNonce);
       const href = createHostCenterHref({
         adapter: options.adapter,
         returnUri: createMobileReturnUri(options.adapter),
@@ -2846,6 +4425,7 @@ export function createMobileClientController<Home = unknown>(
         hostCenterOrigin,
         addingAccount: state.addingAccount,
         generation,
+        sequence: handoffSequence,
       });
       if (!saved || generation !== handoffLaunchGeneration) return;
       const openSystem =
@@ -2854,7 +4434,7 @@ export function createMobileClientController<Home = unknown>(
       try {
         await openSystem(href);
       } catch (error) {
-        await clearPendingHandoffNonce(handoffNonce);
+        await clearPendingHandoffNonce(handoffNonce, handoffSequence);
         throw error;
       }
     },
@@ -2942,6 +4522,9 @@ export function createMobileClientController<Home = unknown>(
       ) {
         return;
       }
+      // Explicit password sign-in supersedes any pending background session
+      // restoration so a delayed refresh cannot invalidate its completion epoch.
+      sessionActivationAttempt += 1;
       const mySignInEpoch = ++signInOperationEpoch;
       activeSignInEpoch = mySignInEpoch;
       const completionEpoch = sessionLifecycleEpoch;
@@ -3052,70 +4635,79 @@ export function createMobileClientController<Home = unknown>(
     async unlockSession() {
       const current = state.lockedSession;
       if (!current) return;
-      const unlockEpoch = sessionLifecycleEpoch;
-      const unlocker = options.nativeBridge.authenticateBiometric;
-      const biometricAvailable =
-        options.nativeBridge.capabilities.biometricAuth &&
-        Boolean(unlocker) &&
-        (options.nativeBridge.checkBiometricAvailable
-          ? await options.nativeBridge.checkBiometricAvailable().catch(() => false)
-          : true);
       if (
-        unlockEpoch !== sessionLifecycleEpoch ||
-        state.lockedSession !== current
+        activeUnlockEpoch !== undefined &&
+        activeUnlockEpoch === unlockOperationEpoch
       ) {
         return;
       }
-      if (!biometricAvailable || !unlocker) {
-        if (sessionUnlockMode(options) === "required") {
-          publish({ status: copy.sessionUnlockUnavailableStatus });
-          return;
-        }
-        publish({ unlockLoading: true });
-        try {
+      const myUnlockEpoch = ++unlockOperationEpoch;
+      activeUnlockEpoch = myUnlockEpoch;
+      const myActivationAttempt = ++sessionActivationAttempt;
+      const unlockEpoch = sessionLifecycleEpoch;
+      const unlockAccountId = state.activeAccountId;
+      const ownsUnlock = () =>
+        myUnlockEpoch === unlockOperationEpoch &&
+        myActivationAttempt === sessionActivationAttempt &&
+        unlockEpoch === sessionLifecycleEpoch &&
+        state.lockedSession === current &&
+        state.activeAccountId === unlockAccountId;
+      publish({ unlockLoading: true });
+      try {
+        const unlocker = options.nativeBridge.authenticateBiometric;
+        const biometricAvailable =
+          options.nativeBridge.capabilities.biometricAuth &&
+          Boolean(unlocker) &&
+          (options.nativeBridge.checkBiometricAvailable
+            ? await options.nativeBridge
+                .checkBiometricAvailable()
+                .catch(() => false)
+            : true);
+        if (!ownsUnlock()) return;
+        if (!biometricAvailable || !unlocker) {
+          if (sessionUnlockMode(options) === "required") {
+            publish({ status: copy.sessionUnlockUnavailableStatus });
+            return;
+          }
           await activateSession(
             current,
             copy.sessionRestoredStatus,
             unlockEpoch,
-            { preservePendingConnect: true },
+            {
+              activateAccountId: unlockAccountId,
+              expectedAttempt: myActivationAttempt,
+              preservePendingConnect: true,
+              unlockAttemptEpoch: myUnlockEpoch,
+            },
           );
-        } finally {
-          if (state.unlockLoading) publish({ unlockLoading: false });
+          return;
         }
-        return;
-      }
-      publish({
-        unlockLoading: true,
-        status: copy.sessionUnlockingStatus,
-      });
-      try {
+        publish({ status: copy.sessionUnlockingStatus });
         const authenticated = await unlocker(
           resolveSessionUnlockPrompt(options.sessionUnlock, current),
         );
-        if (
-          unlockEpoch !== sessionLifecycleEpoch ||
-          state.lockedSession !== current
-        ) {
-          return;
-        }
+        if (!ownsUnlock()) return;
         if (!authenticated) {
           publish({ status: copy.sessionUnlockFailedStatus });
           return;
         }
         await activateSession(current, copy.sessionUnlockedStatus, unlockEpoch, {
+          activateAccountId: unlockAccountId,
+          expectedAttempt: myActivationAttempt,
           preservePendingConnect: true,
+          unlockAttemptEpoch: myUnlockEpoch,
         });
       } catch (error) {
-        if (
-          unlockEpoch === sessionLifecycleEpoch &&
-          state.lockedSession === current
-        ) {
+        if (ownsUnlock()) {
           publish({
             status: mobileErrorMessage(error, copy.sessionUnlockFailedStatus),
           });
         }
       } finally {
-        if (state.unlockLoading) {
+        if (activeUnlockEpoch === myUnlockEpoch) {
+          activeUnlockEpoch = undefined;
+        }
+        if (myUnlockEpoch === unlockOperationEpoch && state.unlockLoading) {
           publish({ unlockLoading: false });
         }
       }
@@ -3165,7 +4757,12 @@ export function createMobileClientController<Home = unknown>(
           publish({ pushStatus: copy.pushUnavailableStatus });
           return;
         }
+        const previousRegistration = state.pushRegistration;
+        const regGen = ++pushRegistrationGeneration;
+        let activeRegGen = regGen;
         publish({ pushLoading: true, pushStatus: copy.pushRegisteringStatus });
+        let pendingRegistration: MobilePushRegistration | undefined;
+        let timedOutInFlight = false;
         try {
           const nativeRegPromise =
             options.nativeBridge.registerPushNotifications({
@@ -3184,11 +4781,18 @@ export function createMobileClientController<Home = unknown>(
             throw nativeRegResult.reason;
           }
           const registration = nativeRegResult.value;
-          if (!currentMatchingSession(current, epoch)) return;
+          if (
+            regGen !== pushRegistrationGeneration ||
+            !currentMatchingSession(current, epoch)
+          ) {
+            return;
+          }
           if (!registration) {
             publish({ pushStatus: copy.pushUnavailableStatus });
             return;
           }
+          beginPendingPusher(active, registration, regGen, epoch);
+          pendingRegistration = registration;
           const hostRegPromise = registerPush({
             session: active,
             registration,
@@ -3198,39 +4802,147 @@ export function createMobileClientController<Home = unknown>(
             signOutCleanupTimeoutMs,
           );
           if (hostRegResult.status === "timed-out") {
-            void hostRegPromise
-              .then(() => {
-                if (currentMatchingSession(current, epoch)) {
-                  publish({
-                    pushRegistration: registration,
-                    pushStatus: copy.pushReadyStatus,
-                  });
-                } else {
-                  void unregisterPushBestEffort(active, registration);
-                }
-              })
-              .catch(() => undefined);
+            timedOutInFlight = true;
+            void hostRegPromise.then(
+              () => {
+                void enqueuePushOperation(async () => {
+                  if (
+                    regGen === pushRegistrationGeneration &&
+                    currentMatchingSession(current, epoch)
+                  ) {
+                    const activePrevious = state.pushRegistration;
+                    if (
+                      activePrevious &&
+                      pushOwnershipKey(active, activePrevious) !==
+                        pushOwnershipKey(active, registration)
+                    ) {
+                      await unregisterPusherIfUnowned(
+                        active,
+                        activePrevious,
+                        regGen,
+                      );
+                      if (
+                        regGen !== pushRegistrationGeneration ||
+                        !currentMatchingSession(current, epoch)
+                      ) {
+                        await handleStalePusherSuccess(
+                          active,
+                          registration,
+                          regGen,
+                        );
+                        return;
+                      }
+                      if (state.pushRegistration === activePrevious) {
+                        publish({ pushRegistration: undefined });
+                      }
+                    }
+                    if (
+                      consumePendingNeedsReapply(active, registration, regGen)
+                    ) {
+                      clearPendingPusherAttempt(active, registration, regGen);
+                      await reapplyActivePushRegistration(
+                        active,
+                        registration,
+                        epoch,
+                      );
+                      return;
+                    }
+                    commitPusherOwnership(active, registration, regGen, epoch);
+                    publish({
+                      pushRegistration: registration,
+                      pushStatus: copy.pushReadyStatus,
+                    });
+                    await flushOrphanedDeferredPushers();
+                    return;
+                  }
+                  await handleStalePusherSuccess(active, registration, regGen);
+                });
+              },
+              () => {
+                void enqueuePushOperation(async () => {
+                  await handleFailedPusherAttempt(active, registration, regGen);
+                });
+              },
+            );
             throw new Error("Host push registration timed out.");
           }
           if (hostRegResult.status === "rejected") {
             throw hostRegResult.reason;
           }
-          if (!currentMatchingSession(current, epoch)) {
-            await unregisterPushBestEffort(active, registration);
+          if (
+            regGen !== pushRegistrationGeneration ||
+            !currentMatchingSession(current, epoch)
+          ) {
+            await handleStalePusherSuccess(active, registration, regGen);
             return;
           }
+          if (
+            previousRegistration &&
+            pushOwnershipKey(active, previousRegistration) !==
+              pushOwnershipKey(active, registration)
+          ) {
+            await unregisterPusherIfUnowned(
+              active,
+              previousRegistration,
+              regGen,
+            );
+            if (
+              regGen !== pushRegistrationGeneration ||
+              !currentMatchingSession(current, epoch)
+            ) {
+              await handleStalePusherSuccess(active, registration, regGen);
+              return;
+            }
+            if (state.pushRegistration === previousRegistration) {
+              publish({ pushRegistration: undefined });
+            }
+          }
+          if (consumePendingNeedsReapply(active, registration, regGen)) {
+            clearPendingPusherAttempt(active, registration, regGen);
+            pendingRegistration = undefined;
+            const repaired = await reapplyActivePushRegistration(
+              active,
+              registration,
+              epoch,
+            );
+            activeRegGen = repaired.generation;
+            if (repaired.outcome === "timed-out") {
+              timedOutInFlight = true;
+              throw new Error("Host push registration timed out.");
+            }
+            if (repaired.outcome === "failed") {
+              throw repaired.error;
+            }
+            await flushOrphanedDeferredPushers();
+            return;
+          }
+          commitPusherOwnership(active, registration, regGen, epoch);
           publish({
             pushRegistration: registration,
             pushStatus: copy.pushReadyStatus,
           });
+          await flushOrphanedDeferredPushers();
         } catch (error) {
-          if (currentMatchingSession(current, epoch)) {
+          if (pendingRegistration && !timedOutInFlight) {
+            await handleFailedPusherAttempt(
+              active,
+              pendingRegistration,
+              regGen,
+            );
+          }
+          if (
+            activeRegGen === pushRegistrationGeneration &&
+            currentMatchingSession(current, epoch)
+          ) {
             publish({
               pushStatus: mobileErrorMessage(error, copy.pushFailedStatus),
             });
           }
         } finally {
-          if (currentMatchingSession(current, epoch)) {
+          if (
+            activeRegGen === pushRegistrationGeneration &&
+            currentMatchingSession(current, epoch)
+          ) {
             publish({ pushLoading: false });
           }
         }
@@ -3316,164 +5028,11 @@ export function createMobileClientController<Home = unknown>(
       }
     },
     async switchAccount(accountId) {
-      const switchAttempt = ++sessionActivationAttempt;
-      if (
-        accountId === state.activeAccountId &&
-        (state.session || state.lockedSession)
-      ) {
-        signInOperationEpoch += 1;
-        publish({
-          addingAccount: false,
-          discovery: undefined,
-          connectPayload: undefined,
-          roundtripVerified: false,
-          signInLoading: false,
-        });
-        // Reconcile persisted activeAccountId in case an earlier superseded
-        // switch had already queued or completed a storage write for another row.
-        await enqueueSessionStorageOperation(async () => {
-          if (
-            switchAttempt !== sessionActivationAttempt ||
-            state.activeAccountId !== accountId
-          ) {
-            return;
-          }
-          const persisted = await loadAccountList();
-          if (
-            persisted.activeId !== accountId &&
-            persisted.accounts.some((row) => row.id === accountId)
-          ) {
-            const restored = await setActiveMobileAccount({
-              adapter: options.adapter,
-              nativeBridge: options.nativeBridge,
-              accountId,
-            });
-            if (
-              switchAttempt === sessionActivationAttempt &&
-              state.activeAccountId === accountId
-            ) {
-              publish(accountListState(restored));
-            }
-          }
-        }).catch(() => undefined);
-        return;
-      }
-      const switchEpoch = sessionLifecycleEpoch;
-      const ownsSwitch = () =>
-        switchEpoch === sessionLifecycleEpoch &&
-        switchAttempt === sessionActivationAttempt;
-      let target: MobileSession | undefined;
-      try {
-        const loaded = await readMobileAccountSessionWithRetirement({
-          adapter: options.adapter,
-          nativeBridge: options.nativeBridge,
-          accountId,
-        });
-        if (loaded.retired) notifyAccountScopesRetired([loaded.retired], "session-invalidated");
-        if (loaded.failure) throw loaded.failure.error;
-        target = loaded.session;
-      } catch (error) {
-        if (ownsSwitch()) {
-          publish({
-            ...accountListState(await loadAccountList()),
-            status: mobileErrorMessage(error, copy.accountMissingStatus),
-          });
-        }
-        return;
-      }
-      if (!ownsSwitch()) return;
-      if (!target) {
-        publish({
-          ...accountListState(await loadAccountList()),
-          status: copy.accountMissingStatus,
-        });
-        return;
-      }
-      // The app-wide lock still applies: a locked app stays locked and the
-      // unlock opens the account just chosen.
-      if (state.lockedSession && !state.session) {
-        let list: MobileAccountList | undefined;
-        try {
-          list = await enqueueSessionStorageOperation(async () => {
-            if (!ownsSwitch()) return undefined;
-            return await setActiveMobileAccount({
-              adapter: options.adapter,
-              nativeBridge: options.nativeBridge,
-              accountId,
-            });
-          });
-        } catch (error) {
-          if (ownsSwitch()) {
-            const visibleActiveId = state.activeAccountId;
-            if (visibleActiveId) {
-              await enqueueSessionStorageOperation(async () => {
-                if (!ownsSwitch() || state.activeAccountId !== visibleActiveId) {
-                  return;
-                }
-                const persisted = await loadAccountList();
-                if (
-                  persisted.activeId !== visibleActiveId &&
-                  persisted.accounts.some((row) => row.id === visibleActiveId)
-                ) {
-                  await setActiveMobileAccount({
-                    adapter: options.adapter,
-                    nativeBridge: options.nativeBridge,
-                    accountId: visibleActiveId,
-                  });
-                }
-              }).catch(() => undefined);
-            }
-            const currentList = await loadAccountList();
-            publish({
-              accounts: currentList.accounts,
-              activeAccountId: visibleActiveId,
-              status: mobileErrorMessage(error, copy.accountMissingStatus),
-            });
-          }
-          return;
-        }
-        if (!list || !ownsSwitch()) return;
-        invalidateSessionLifecycle();
-        connectionEpoch += 1;
-        signInOperationEpoch += 1;
-        connectionAbortController?.abort();
-        connectionAbortController = undefined;
-        publish({
-          ...accountListState(list),
-          addingAccount: false,
-          discovery: undefined,
-          connectPayload: undefined,
-          connectionRetryHost: undefined,
-          connectionError: undefined,
-          roundtripVerified: false,
-          signInLoading: false,
-          unlockLoading: false,
-          home: undefined,
-          homeStatus: "",
-          lockedSession: target,
-          status: copy.sessionLockedStatus,
-        });
-        return;
-      }
-      // Prepare and refresh the target before committing activeAccountId or
-      // clearing the current session/home, so a transient refresh failure
-      // leaves the active account coherent.
-      const hadActiveSession = Boolean(state.session);
-      await activateSession(
-        target,
-        copy.accountSwitchedStatus,
-        switchEpoch,
-        {
-          activateAccountId: accountId,
-          expectedAttempt: switchAttempt,
-          keepActiveSessionOnFailure: hadActiveSession,
-          invalidateConnectOnCommit: true,
-        },
-      );
+      await switchAccountInternal(accountId);
     },
     addAccount() {
       void clearPendingRetryHandoff();
-      connectionEpoch += 1;
+      advanceConnectionEpoch();
       signInOperationEpoch += 1;
       connectionAbortController?.abort();
       connectionAbortController = undefined;
@@ -3491,7 +5050,16 @@ export function createMobileClientController<Home = unknown>(
     },
     cancelAddAccount() {
       void clearPendingRetryHandoff();
-      connectionEpoch += 1;
+      handoffLaunchGeneration += 1;
+      const cancelledHandoffNonce = pendingHandoffNonce?.nonce;
+      const cancelHandoffSequence = globalHandoffSaveSequence;
+      rememberConsumedHandoffNonce(cancelledHandoffNonce);
+      pendingHandoffNonce = undefined;
+      void clearPendingHandoffNonce(
+        cancelledHandoffNonce,
+        cancelHandoffSequence,
+      );
+      advanceConnectionEpoch();
       signInOperationEpoch += 1;
       routeOperationEpoch += 1;
       connectionAbortController?.abort();
