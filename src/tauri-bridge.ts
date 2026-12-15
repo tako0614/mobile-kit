@@ -275,10 +275,42 @@ export type TauriHttpFetchLike = (
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+const TAURI_ROUTED_FETCH_META = Symbol.for(
+  "takos.mobile-kit.tauri-routed-fetch",
+);
+
+interface TauriRoutedFetchMeta {
+  readonly originalGlobalFetch?: FetchLike;
+  readonly nativeFetch: FetchLike;
+  readonly tauriFetch: TauriHttpFetchLike;
+  readonly routedFetch: FetchLike;
+  readonly baseHref?: string | (() => string | undefined);
+}
+
+export interface CreateTauriRoutedFetchOptions {
+  readonly nativeFetch?: FetchLike;
+  readonly baseHref?: string | (() => string | undefined);
+}
+
+export interface InstallTauriSafeGlobalFetchOptions
+  extends CreateTauriRoutedFetchOptions {
+  readonly target?: { fetch: FetchLike };
+  readonly isTauriRuntime?: () => boolean;
+}
+
+export interface InstalledTauriSafeGlobalFetch {
+  readonly fetch: FetchLike;
+  readonly nativeFetch: FetchLike;
+  readonly installed: boolean;
+  readonly restore: () => void;
+}
+
 /**
  * Wraps `@tauri-apps/plugin-http`'s `fetch` so standard `redirect: "error"`
  * and `redirect: "manual"` options are honored even though `tauri-plugin-http`
- * ignores `RequestInit.redirect` and only honors `maxRedirections`.
+ * ignores `RequestInit.redirect` and only honors `maxRedirections`, forwards
+ * `Request.signal` into `init.signal`, and cancels unread native response
+ * bodies before throwing on unexpected redirects.
  */
 export function createTauriSafeFetch(baseFetch: TauriHttpFetchLike): FetchLike {
   return async (input, init) => {
@@ -286,8 +318,15 @@ export function createTauriSafeFetch(baseFetch: TauriHttpFetchLike): FetchLike {
       init?.redirect ?? (input instanceof Request ? input.redirect : undefined);
     const shouldBlockRedirects =
       effectiveRedirect === "error" || effectiveRedirect === "manual";
+    const forwardedSignal =
+      input instanceof Request && init?.signal === undefined && input.signal
+        ? input.signal
+        : undefined;
     const requestInit: TauriHttpRequestInit | undefined =
-      init || shouldBlockRedirects ? { ...init } : undefined;
+      init || shouldBlockRedirects || forwardedSignal ? { ...init } : undefined;
+    if (requestInit && forwardedSignal) {
+      requestInit.signal = forwardedSignal;
+    }
     if (requestInit && shouldBlockRedirects) {
       requestInit.redirect = effectiveRedirect;
       requestInit.maxRedirections = 0;
@@ -297,10 +336,233 @@ export function createTauriSafeFetch(baseFetch: TauriHttpFetchLike): FetchLike {
       effectiveRedirect === "error" &&
       REDIRECT_STATUSES.has(response.status)
     ) {
+      await cancelResponseBody(response);
       throw new TypeError("Unexpected redirect response.");
     }
     return response;
   };
+}
+
+/**
+ * Routes external `http:`/`https:` requests through `createTauriSafeFetch`
+ * while keeping Tauri IPC (`ipc://`, `*.localhost`), custom schemes
+ * (`tauri:`, `asset:`, `blob:`, `data:`, `file:`), unparseable/relative URLs
+ * without an `http:`/`https:` base, and same-origin dev-server requests on the
+ * native WebView `fetch` to avoid infinite IPC recursion or broken HMR/assets.
+ */
+export function createTauriRoutedFetch(
+  tauriFetch: TauriHttpFetchLike,
+  options: CreateTauriRoutedFetchOptions = {},
+): FetchLike {
+  const existingGlobalMeta = readTauriRoutedFetchMeta(globalThis.fetch);
+  const nativeFetch =
+    options.nativeFetch ??
+    existingGlobalMeta?.nativeFetch ??
+    globalThis.fetch.bind(globalThis);
+  const safeTauriFetch = createTauriSafeFetch(tauriFetch);
+
+  const routedFetch: FetchLike = async (input, init) => {
+    const decision = resolveTauriFetchRoute(input, options.baseHref);
+    if (decision.useNative) {
+      return await nativeFetch(input, init);
+    }
+    return await safeTauriFetch(decision.resolvedInput, init);
+  };
+
+  attachTauriRoutedFetchMeta(routedFetch, {
+    nativeFetch,
+    tauriFetch,
+    routedFetch,
+    baseHref: options.baseHref,
+  });
+  return routedFetch;
+}
+
+/**
+ * Idempotently installs a routed Tauri safe fetch onto `globalThis.fetch` (or
+ * `options.target.fetch`), preserving the original native WebView `fetch` for
+ * internal Tauri IPC, asset schemes, and same-origin dev-server traffic.
+ */
+export function installTauriSafeGlobalFetch(
+  tauriFetch: TauriHttpFetchLike,
+  options: InstallTauriSafeGlobalFetchOptions = {},
+): InstalledTauriSafeGlobalFetch {
+  const target = options.target ?? globalThis;
+  const currentFetch = target.fetch;
+  const existingMeta = readTauriRoutedFetchMeta(currentFetch);
+
+  if (options.isTauriRuntime && !options.isTauriRuntime()) {
+    return {
+      fetch: currentFetch,
+      nativeFetch:
+        existingMeta?.nativeFetch ?? currentFetch.bind(target),
+      installed: false,
+      restore: () => {},
+    };
+  }
+
+  if (
+    existingMeta &&
+    existingMeta.tauriFetch === tauriFetch &&
+    (options.nativeFetch === undefined ||
+      options.nativeFetch === existingMeta.nativeFetch) &&
+    options.baseHref === existingMeta.baseHref
+  ) {
+    const restoreTarget = existingMeta.originalGlobalFetch ?? currentFetch;
+    return {
+      fetch: existingMeta.routedFetch,
+      nativeFetch: existingMeta.nativeFetch,
+      installed: true,
+      restore: () => {
+        if (target.fetch === existingMeta.routedFetch) {
+          target.fetch = restoreTarget;
+        }
+      },
+    };
+  }
+
+  const originalGlobalFetch =
+    existingMeta?.originalGlobalFetch ?? currentFetch;
+  const nativeFetch =
+    options.nativeFetch ??
+    existingMeta?.nativeFetch ??
+    originalGlobalFetch.bind(target);
+  const routedFetch = createTauriRoutedFetch(tauriFetch, {
+    nativeFetch,
+    baseHref: options.baseHref,
+  });
+
+  attachTauriRoutedFetchMeta(routedFetch, {
+    originalGlobalFetch,
+    nativeFetch,
+    tauriFetch,
+    routedFetch,
+    baseHref: options.baseHref,
+  });
+  target.fetch = routedFetch;
+
+  return {
+    fetch: routedFetch,
+    nativeFetch,
+    installed: true,
+    restore: () => {
+      if (target.fetch === routedFetch) {
+        target.fetch = originalGlobalFetch;
+      }
+    },
+  };
+}
+
+function resolveTauriFetchRoute(
+  input: RequestInfo | URL,
+  baseHrefOption: string | (() => string | undefined) | undefined,
+):
+  | { readonly useNative: true }
+  | { readonly useNative: false; readonly resolvedInput: RequestInfo | URL } {
+  const rawUrl =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.href
+        : input instanceof Request
+          ? input.url
+          : String(input);
+  const rawBaseHref =
+    typeof baseHrefOption === "function"
+      ? baseHrefOption()
+      : (baseHrefOption ?? readGlobalLocationHref());
+  let baseUrl: URL | undefined;
+  if (rawBaseHref) {
+    try {
+      baseUrl = new URL(rawBaseHref);
+    } catch {
+      baseUrl = undefined;
+    }
+  }
+  let parsed: URL;
+  try {
+    parsed = baseUrl ? new URL(rawUrl, baseUrl) : new URL(rawUrl);
+  } catch {
+    return { useNative: true };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { useNative: true };
+  }
+  if (isTauriInternalHostname(parsed.hostname)) {
+    return { useNative: true };
+  }
+  if (
+    baseUrl &&
+    (baseUrl.protocol === "http:" || baseUrl.protocol === "https:") &&
+    parsed.origin === baseUrl.origin
+  ) {
+    return { useNative: true };
+  }
+  // Resolve scheme-relative strings ("//api.example/x") to an absolute URL so
+  // Rust's URL parser inside tauri-plugin-http receives a valid absolute URL.
+  const resolvedInput =
+    typeof input === "string" && input.trimStart().startsWith("//")
+      ? parsed.href
+      : input;
+  return { useNative: false, resolvedInput };
+}
+
+function isTauriInternalHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/\.+$/u, "");
+  return (
+    normalized === "ipc.localhost" ||
+    normalized === "tauri.localhost" ||
+    normalized === "asset.localhost" ||
+    normalized.endsWith(".localhost")
+  );
+}
+
+function readGlobalLocationHref(): string | undefined {
+  const location = (
+    globalThis as { readonly location?: { readonly href?: unknown } }
+  ).location;
+  return typeof location?.href === "string" ? location.href : undefined;
+}
+
+function readTauriRoutedFetchMeta(
+  fn: unknown,
+): TauriRoutedFetchMeta | undefined {
+  if (typeof fn !== "function") return undefined;
+  return (
+    fn as unknown as {
+      readonly [TAURI_ROUTED_FETCH_META]?: TauriRoutedFetchMeta;
+    }
+  )[TAURI_ROUTED_FETCH_META];
+}
+
+function attachTauriRoutedFetchMeta(
+  fn: FetchLike,
+  meta: TauriRoutedFetchMeta,
+): void {
+  Object.defineProperty(fn, TAURI_ROUTED_FETCH_META, {
+    value: meta,
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  });
+}
+
+async function cancelResponseBody(response: Response): Promise<void> {
+  const body = response.body;
+  if (!body || body.locked) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve(body.cancel()).catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 250);
+      }),
+    ]);
+  } catch {
+    // Ignore stream cancellation failures on unread responses.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export type TauriPlatform =

@@ -39,6 +39,7 @@ export async function fetchWire<T>(
 ): Promise<T> {
   const response = await fetcher(url, jsonRequest(init));
   if (!response.ok) {
+    await cancelResponseBody(response);
     throw new Error(`Discovery request failed: ${response.status} ${url}`);
   }
   return decodeWire(decoder, await response.json(), url);
@@ -52,8 +53,12 @@ export async function fetchOptionalWire<T>(
   init?: RequestInit,
 ): Promise<T | undefined> {
   const response = await fetcher(url, jsonRequest(init));
-  if (response.status === 404) return undefined;
+  if (response.status === 404) {
+    await cancelResponseBody(response);
+    return undefined;
+  }
   if (!response.ok) {
+    await cancelResponseBody(response);
     throw new Error(`Discovery request failed: ${response.status} ${url}`);
   }
   return decodeWire(decoder, await response.json(), url);
@@ -79,4 +84,22 @@ function jsonRequest(init: RequestInit | undefined): RequestInit {
   const headers = new Headers(init?.headers);
   if (!headers.has("accept")) headers.set("accept", "application/json");
   return { ...init, headers };
+}
+
+async function cancelResponseBody(response: Response): Promise<void> {
+  const body = response.body;
+  if (!body || body.locked) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve(body.cancel()).catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 250);
+      }),
+    ]);
+  } catch {
+    // Ignore stream cancellation failures on unread responses.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

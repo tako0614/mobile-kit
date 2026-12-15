@@ -106,6 +106,7 @@ export async function fetchOidcMetadata(input: {
     headers: { accept: "application/json" },
   });
   if (!response.ok) {
+    await cancelResponseBody(response);
     throw new Error(`OIDC discovery failed: ${response.status}`);
   }
   const value = decodeWire(
@@ -250,6 +251,7 @@ export async function exchangeOidcCode(
     body,
   });
   if (!response.ok) {
+    await cancelResponseBody(response);
     throw new Error(`OIDC token exchange failed: ${response.status}`);
   }
   return decodeOidcTokenResponse(await response.json(), tokenEndpoint);
@@ -316,4 +318,22 @@ function base64UrlEncode(bytes: Uint8Array): string {
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
     .replace(/=+$/g, "");
+}
+
+async function cancelResponseBody(response: Response): Promise<void> {
+  const body = response.body;
+  if (!body || body.locked) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve(body.cancel()).catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 250);
+      }),
+    ]);
+  } catch {
+    // Ignore stream cancellation failures on unread responses.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

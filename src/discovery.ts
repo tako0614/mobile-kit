@@ -107,9 +107,31 @@ async function fetchOptionalJson(
     headers: { accept: "application/json" },
     signal,
   });
-  if (response.status === 404) return undefined;
+  if (response.status === 404) {
+    await cancelResponseBody(response);
+    return undefined;
+  }
   if (!response.ok) {
+    await cancelResponseBody(response);
     throw new Error(`Discovery request failed: ${response.status} ${url}`);
   }
   return await response.json();
+}
+
+async function cancelResponseBody(response: Response): Promise<void> {
+  const body = response.body;
+  if (!body || body.locked) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve(body.cancel()).catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 250);
+      }),
+    ]);
+  } catch {
+    // Ignore stream cancellation failures on unread responses.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

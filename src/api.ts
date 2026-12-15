@@ -123,6 +123,7 @@ export function createMobileApiClient(input: {
       effectiveRedirect === "error" &&
       REDIRECT_STATUSES.has(response.status)
     ) {
+      await cancelResponseBody(response);
       throw new TypeError("Unexpected redirect response.");
     }
     if (!response.ok) {
@@ -167,6 +168,7 @@ async function readErrorDetail(response: Response): Promise<string | null> {
   try {
     body = (await response.text()).slice(0, MAX_ERROR_DETAIL_BYTES);
   } catch {
+    await cancelResponseBody(response);
     return null;
   }
   if (!body.trim()) return null;
@@ -383,4 +385,22 @@ function invalidPusherError(input: {
 }): Error {
   const field = input.field ? ` (${input.field})` : "";
   return new Error(`Notification pusher is invalid${field}: ${input.error}`);
+}
+
+async function cancelResponseBody(response: Response): Promise<void> {
+  const body = response.body;
+  if (!body || body.locked) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve(body.cancel()).catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 250);
+      }),
+    ]);
+  } catch {
+    // Ignore stream cancellation failures on unread responses.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

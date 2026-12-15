@@ -887,12 +887,14 @@ function checkViteConfig(viteConfig) {
 }
 
 function checkNativeBridge(nativeTs, mobileKitTauriBridgeTs) {
+  const activeNativeTs = stripJsCommentsPreservingStrings(nativeTs);
+  const codeOnlyNativeTs = stripJsCommentsAndStringContents(nativeTs);
   expect(
-    nativeTs.includes("createTauriMobileDefaultProductBridge"),
+    activeNativeTs.includes("createTauriMobileDefaultProductBridge"),
     "native bridge uses the shared default Tauri product bridge",
   );
   expect(
-    nativeTs.includes("keychainService:") &&
+    activeNativeTs.includes("keychainService:") &&
       mobileKitTauriBridgeTs.includes("createTauriKeystoreStrongholdPassword"),
     "native bridge derives Stronghold password through product-local keystore source",
   );
@@ -906,16 +908,272 @@ function checkNativeBridge(nativeTs, mobileKitTauriBridgeTs) {
     "native bridge recognizes the product-scoped legacy Store migration source",
   );
   expect(
-    !nativeTs.includes(`${product}-mobile-stronghold-v1`) &&
+    !activeNativeTs.includes(`${product}-mobile-stronghold-v1`) &&
       !mobileKitTauriBridgeTs.includes(`${product}-mobile-stronghold-v1`),
     "native bridge does not use the checked-in Stronghold development password",
   );
   expect(
-    nativeTs.includes("@tauri-apps/plugin-clipboard-manager") &&
-      nativeTs.includes("writeText") &&
-      nativeTs.includes("clipboard:"),
+    activeNativeTs.includes("@tauri-apps/plugin-clipboard-manager") &&
+      activeNativeTs.includes("writeText") &&
+      activeNativeTs.includes("clipboard:"),
     "native bridge wires clipboard-manager text writes through the shared bridge",
   );
+  const installsOnGlobalFetch = hasGlobalTauriSafeFetchInstallCall(
+    codeOnlyNativeTs,
+  );
+  const globalObjectPattern =
+    "(?:\\(\\s*)*(?:globalThis|window|self)(?:\\s+as\\s+[^)]+)?(?:\\s*\\))*";
+  const globalFetchReceiverPattern = `${globalObjectPattern}\\s*(?:\\.\\s*fetch|\\[\\s*"fetch"\\s*\\])(?:\\s*\\))*`;
+  const assignsRoutedGlobalFetch = new RegExp(
+    `(?:^|[^\\w$.])${globalFetchReceiverPattern}\\s*=(?![=>])\\s*createTauriRoutedFetch\\s*\\(`,
+  ).test(codeOnlyNativeTs);
+  const usesRoutedGlobalFetch =
+    (installsOnGlobalFetch || assignsRoutedGlobalFetch) &&
+    mobileKitTauriBridgeTs.includes(
+      "export function installTauriSafeGlobalFetch",
+    ) &&
+    mobileKitTauriBridgeTs.includes("export function createTauriRoutedFetch");
+  const assignsUnroutedGlobalFetch =
+    new RegExp(
+      `(?:^|[^\\w$.])${globalFetchReceiverPattern}\\s*(?:\\?\\?=|\\|\\|=|&&=|=(?![=>]))(?!\\s*createTauriRoutedFetch\\s*\\()`,
+    ).test(codeOnlyNativeTs) ||
+    new RegExp(
+      `\\bObject\\s*\\.\\s*defineProperty\\s*\\(\\s*${globalObjectPattern}\\s*,\\s*"fetch"\\s*,`,
+    ).test(codeOnlyNativeTs) ||
+    new RegExp(
+      `\\bReflect\\s*\\.\\s*set\\s*\\(\\s*${globalObjectPattern}\\s*,\\s*"fetch"\\s*,`,
+    ).test(codeOnlyNativeTs) ||
+    hasUnroutedObjectAssignGlobalFetch(codeOnlyNativeTs, globalObjectPattern);
+  expect(
+    usesRoutedGlobalFetch,
+    "native bridge installs routed Tauri safe global fetch",
+  );
+  expect(
+    !assignsUnroutedGlobalFetch,
+    "native bridge does not assign bare tauriFetch or unrouted createTauriSafeFetch to global fetch",
+  );
+}
+
+function findBalancedParenEnd(text, openParenIndex) {
+  let depth = 0;
+  for (let i = openParenIndex; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitTopLevelCommaItems(text) {
+  const items = [];
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "{") braceDepth += 1;
+    else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (
+      ch === "," &&
+      parenDepth === 0 &&
+      braceDepth === 0 &&
+      bracketDepth === 0
+    ) {
+      const part = text.slice(start, i).trim();
+      if (part) items.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) items.push(tail);
+  return items;
+}
+
+function unwrapOuterParens(expr) {
+  let current = expr.trim();
+  while (current.startsWith("(") && current.endsWith(")")) {
+    if (findBalancedParenEnd(current, 0) !== current.length - 1) break;
+    current = current.slice(1, -1).trim();
+  }
+  return current;
+}
+
+function hasGlobalTauriSafeFetchInstallCall(codeOnlyText) {
+  const callRe = /(?:^|[^\w$.])installTauriSafeGlobalFetch\s*\(/g;
+  for (const match of codeOnlyText.matchAll(callRe)) {
+    const openParenIndex = match.index + match[0].length - 1;
+    const closeIndex = findBalancedParenEnd(codeOnlyText, openParenIndex);
+    if (closeIndex === -1) continue;
+    const args = splitTopLevelCommaItems(
+      codeOnlyText.slice(openParenIndex + 1, closeIndex),
+    );
+    if (args.length === 0) continue;
+    if (args.length === 1) return true;
+    const secondArg = unwrapOuterParens(args[1]);
+    if (secondArg === "undefined") return true;
+    if (!secondArg.startsWith("{") || !secondArg.endsWith("}")) {
+      continue;
+    }
+    const entries = splitTopLevelCommaItems(secondArg.slice(1, -1));
+    const hasUnsafeTargetOption = entries.some((entry) => {
+      const trimmed = entry.trim();
+      if (trimmed.startsWith("...") || trimmed.startsWith("[")) {
+        return true;
+      }
+      return /^(?:target|"target")\s*(?::|$)/.test(trimmed);
+    });
+    if (!hasUnsafeTargetOption) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnroutedObjectAssignGlobalFetch(codeOnlyText, globalObjectPattern) {
+  const callRe = /(?:^|[^\w$.])Object\s*\.\s*assign\s*\(/g;
+  const targetRe = new RegExp(`^${globalObjectPattern}$`);
+  for (const match of codeOnlyText.matchAll(callRe)) {
+    const openParenIndex = match.index + match[0].length - 1;
+    const closeIndex = findBalancedParenEnd(codeOnlyText, openParenIndex);
+    if (closeIndex === -1) continue;
+    const args = splitTopLevelCommaItems(
+      codeOnlyText.slice(openParenIndex + 1, closeIndex),
+    );
+    if (args.length < 2 || !targetRe.test(args[0].trim())) continue;
+    for (const sourceArg of args.slice(1)) {
+      const unwrapped = unwrapOuterParens(sourceArg);
+      if (!unwrapped.startsWith("{") || !unwrapped.endsWith("}")) continue;
+      for (const entry of splitTopLevelCommaItems(unwrapped.slice(1, -1))) {
+        const fetchMatch = entry
+          .trim()
+          .match(/^(?:fetch|"fetch"|\[\s*"fetch"\s*\])\s*(?::([\s\S]*)|$)/);
+        if (!fetchMatch) continue;
+        const value = fetchMatch[1]?.trim();
+        if (!value || !/^createTauriRoutedFetch\s*\(/.test(value)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function stripJsCommentsAndStringContents(text) {
+  let out = "";
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    const next = text[index + 1];
+    if (ch === "/" && next === "/") {
+      index += 2;
+      while (index < text.length && text[index] !== "\n") index += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let sawNewline = false;
+      index += 2;
+      while (index < text.length) {
+        if (text[index] === "*" && text[index + 1] === "/") {
+          index += 2;
+          break;
+        }
+        if (text[index] === "\n") {
+          sawNewline = true;
+          out += "\n";
+        }
+        index += 1;
+      }
+      if (!sawNewline) out += " ";
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      let literal = "";
+      index += 1;
+      while (index < text.length) {
+        if (text[index] === "\\" && index + 1 < text.length) {
+          literal += text.slice(index, index + 2);
+          index += 2;
+          continue;
+        }
+        if (text[index] === quote) {
+          index += 1;
+          break;
+        }
+        literal += text[index];
+        index += 1;
+      }
+      out +=
+        literal === "fetch" || literal === "target"
+          ? JSON.stringify(literal)
+          : '""';
+      continue;
+    }
+    out += ch;
+    index += 1;
+  }
+  return out;
+}
+
+function stripJsCommentsPreservingStrings(text) {
+  let out = "";
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    const next = text[index + 1];
+    if (ch === "/" && next === "/") {
+      index += 2;
+      while (index < text.length && text[index] !== "\n") index += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let sawNewline = false;
+      index += 2;
+      while (index < text.length) {
+        if (text[index] === "*" && text[index + 1] === "/") {
+          index += 2;
+          break;
+        }
+        if (text[index] === "\n") {
+          sawNewline = true;
+          out += "\n";
+        }
+        index += 1;
+      }
+      if (!sawNewline) out += " ";
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      out += ch;
+      index += 1;
+      while (index < text.length) {
+        if (text[index] === "\\" && index + 1 < text.length) {
+          out += text.slice(index, index + 2);
+          index += 2;
+          continue;
+        }
+        out += text[index];
+        if (text[index] === quote) {
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+      continue;
+    }
+    out += ch;
+    index += 1;
+  }
+  return out;
 }
 
 function checkRemotePushPlugin(
