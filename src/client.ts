@@ -596,6 +596,7 @@ export function createMobileClientController<Home = unknown>(
   let activeSignInEpoch: number | undefined;
   let unlockOperationEpoch = 0;
   let activeUnlockEpoch: number | undefined;
+  const unlockedAccountIds = new Set<string>();
   let started = false;
 
   function advanceConnectionEpoch(
@@ -1722,6 +1723,7 @@ export function createMobileClientController<Home = unknown>(
       readonly expectedExternalConnectionEpoch?: number;
       readonly expectedSignInOperationEpoch?: number;
       readonly unlockAttemptEpoch?: number;
+      readonly markUnlockedAccountId?: string;
     } = {},
   ): Promise<{
     readonly outcome: "activated" | "failed" | "superseded";
@@ -1919,6 +1921,9 @@ export function createMobileClientController<Home = unknown>(
         activeSignInEpoch !== undefined &&
         activeSignInEpoch === signInOperationEpoch &&
         !shouldInvalidateConnect;
+      if (activationOptions.markUnlockedAccountId) {
+        unlockedAccountIds.add(activationOptions.markUnlockedAccountId);
+      }
       publish({
         session,
         knownHosts,
@@ -2057,7 +2062,7 @@ export function createMobileClientController<Home = unknown>(
     session: MobileSession,
     expectedEpoch: number,
     isStillValid: () => boolean = () => true,
-  ): Promise<boolean> {
+  ): Promise<MobileAccountSummary | undefined> {
     const stillValid = () =>
       expectedEpoch === sessionLifecycleEpoch && isStillValid();
     const result = await enqueueSessionStorageOperation(async () => {
@@ -2101,11 +2106,12 @@ export function createMobileClientController<Home = unknown>(
       }
       return saved;
     });
-    if (!result) return false;
+    if (!result?.row) return undefined;
+    unlockedAccountIds.add(result.row.id);
     if (result.evicted.length > 0) {
       notifyAccountScopesRetired(result.evicted, "evicted");
     }
-    return true;
+    return result.row;
   }
 
   async function persistRefreshedSession(
@@ -2149,6 +2155,9 @@ export function createMobileClientController<Home = unknown>(
     retired: readonly MobileAccountSummary[],
     reason: MobileRetiredScopeReason,
   ) {
+    for (const row of retired) {
+      unlockedAccountIds.delete(row.id);
+    }
     const notify = options.onAccountScopeRetired;
     if (!notify) return;
     for (const row of retired) {
@@ -3451,102 +3460,195 @@ export function createMobileClientController<Home = unknown>(
     }
   }
 
-  async function continueWithSavedAccountAfterSignOut(
-    accountId: string,
+  async function lockRemainingAccountAfterSignOut(
+    initialList: MobileAccountList,
     wasLocked: boolean,
     expectedEpoch: number,
     startOwner: number,
-  ) {
-    if (!wasLocked && sessionUnlockMode(options) !== "required") {
-      await controller.switchAccount(accountId);
-      return;
-    }
-    let target: MobileSession | undefined;
-    try {
-      const loaded = await readMobileAccountSessionWithRetirement({
-        adapter: options.adapter,
-        nativeBridge: options.nativeBridge,
-        accountId,
-      });
-      if (loaded.retired) {
-        notifyAccountScopesRetired([loaded.retired], "session-invalidated");
-      }
-      if (loaded.failure) throw loaded.failure.error;
-      target = loaded.session;
-    } catch (error) {
+  ): Promise<"locked" | "activate" | "empty" | "superseded" | "failed"> {
+    const owns = () =>
+      startOwner === startLifecycleEpoch &&
+      expectedEpoch === sessionLifecycleEpoch;
+    let currentList = initialList;
+
+    while (currentList.accounts.length > 0) {
+      if (!owns()) return "superseded";
+      const candidate = currentList.accounts[0]!;
       if (
-        startOwner === startLifecycleEpoch &&
-        expectedEpoch === sessionLifecycleEpoch
+        !wasLocked &&
+        sessionUnlockMode(options) !== "required" &&
+        unlockedAccountIds.has(candidate.id)
       ) {
-        publish({
-          ...accountListState(await loadAccountList()),
-          status: mobileErrorMessage(error, copy.accountMissingStatus),
-        });
+        return "activate";
       }
-      return;
-    }
-    if (
-      startOwner !== startLifecycleEpoch ||
-      expectedEpoch !== sessionLifecycleEpoch
-    ) {
-      return;
-    }
-    if (!target) {
-      publish({
-        ...accountListState(await loadAccountList()),
-        status: copy.accountMissingStatus,
-      });
-      return;
-    }
-    const mustLock =
-      wasLocked || (await shouldLockRestoredSession(options, target));
-    if (
-      startOwner !== startLifecycleEpoch ||
-      expectedEpoch !== sessionLifecycleEpoch
-    ) {
-      return;
-    }
-    if (!mustLock) {
-      await controller.switchAccount(accountId);
-      return;
-    }
-    let nextList: MobileAccountList;
-    try {
-      nextList = await enqueueSessionStorageOperation(async () =>
-        await setActiveMobileAccount({
+      let target: MobileSession | undefined;
+      try {
+        const loaded = await readMobileAccountSessionWithRetirement({
           adapter: options.adapter,
           nativeBridge: options.nativeBridge,
-          accountId,
-        }),
-      );
-    } catch (error) {
-      if (
-        startOwner === startLifecycleEpoch &&
-        expectedEpoch === sessionLifecycleEpoch
-      ) {
+          accountId: candidate.id,
+        });
+        if (loaded.retired) {
+          notifyAccountScopesRetired([loaded.retired], "session-invalidated");
+        }
+        if (loaded.failure) throw loaded.failure.error;
+        target = loaded.session;
+      } catch (error) {
+        if (!owns()) return "superseded";
+        const refreshed = await loadAccountList();
+        if (!owns()) return "superseded";
+        if (refreshed.accounts.some((row) => row.id === candidate.id)) {
+          publish({
+            ...accountListState(refreshed),
+            session: undefined,
+            lockedSession: undefined,
+            status: mobileErrorMessage(error, copy.accountMissingStatus),
+          });
+          return "failed";
+        }
+        currentList = refreshed;
+        continue;
+      }
+      if (!owns()) return "superseded";
+      if (!target) {
+        const refreshed = await loadAccountList();
+        if (!owns()) return "superseded";
+        if (refreshed.accounts.some((row) => row.id === candidate.id)) {
+          publish({
+            ...accountListState(refreshed),
+            session: undefined,
+            lockedSession: undefined,
+            status: copy.accountMissingStatus,
+          });
+          return "failed";
+        }
+        currentList = refreshed;
+        continue;
+      }
+      const mustLock =
+        wasLocked || (await shouldLockRestoredSession(options, target));
+      if (!owns()) return "superseded";
+      if (!mustLock) {
+        return "activate";
+      }
+      let nextList: MobileAccountList | undefined;
+      try {
+        nextList = await enqueueSessionStorageOperation(async () => {
+          if (!owns()) return undefined;
+          return await setActiveMobileAccount({
+            adapter: options.adapter,
+            nativeBridge: options.nativeBridge,
+            accountId: candidate.id,
+          });
+        });
+      } catch (error) {
+        if (!owns()) return "superseded";
+        const refreshed = await loadAccountList();
+        if (!owns()) return "superseded";
         publish({
-          ...accountListState(await loadAccountList()),
+          ...accountListState(refreshed),
+          session: undefined,
+          lockedSession: undefined,
           status: mobileErrorMessage(error, copy.accountMissingStatus),
         });
+        return "failed";
       }
+      if (!nextList || !owns()) return "superseded";
+      invalidateSessionLifecycle();
+      publish({
+        ...accountListState(nextList),
+        session: undefined,
+        lockedSession: target,
+        home: undefined,
+        homeStatus: "",
+        homeLoading: false,
+        status: copy.sessionLockedStatus,
+      });
+      return "locked";
+    }
+    return "empty";
+  }
+
+  async function lockFirstRemainingSavedAccountOnStart(
+    initialAccounts: readonly MobileAccountSummary[],
+    startEpoch: number,
+    startActivationAttempt: number,
+    ownsStart: () => boolean,
+  ): Promise<void> {
+    const stillOwned = () =>
+      ownsStart() &&
+      startEpoch === sessionLifecycleEpoch &&
+      startActivationAttempt === sessionActivationAttempt;
+    const candidates = [...initialAccounts];
+    let retiredAny = false;
+    while (candidates.length > 0 && stillOwned()) {
+      const candidate = candidates.shift()!;
+      let target: MobileSession | undefined;
+      try {
+        const loaded = await readMobileAccountSessionWithRetirement({
+          adapter: options.adapter,
+          nativeBridge: options.nativeBridge,
+          accountId: candidate.id,
+        });
+        if (loaded.retired) {
+          retiredAny = true;
+          notifyAccountScopesRetired([loaded.retired], "session-invalidated");
+        }
+        if (loaded.failure) continue;
+        target = loaded.session;
+      } catch {
+        // Transient storage read error: keep the account list intact;
+        // switchAccountInternal still enforces shouldLockRestoredSession.
+        return;
+      }
+      if (!stillOwned()) return;
+      if (!target) continue;
+      const shouldLock = await shouldLockRestoredSession(options, target);
+      if (!stillOwned()) return;
+      if (!shouldLock) {
+        if (retiredAny) {
+          const refreshed = await loadAccountList();
+          if (stillOwned()) publish(accountListState(refreshed));
+        }
+        return;
+      }
+      let nextList: MobileAccountList | undefined;
+      try {
+        nextList = await enqueueSessionStorageOperation(async () => {
+          if (!stillOwned()) return undefined;
+          return await setActiveMobileAccount({
+            adapter: options.adapter,
+            nativeBridge: options.nativeBridge,
+            accountId: candidate.id,
+          });
+        });
+      } catch {
+        if (stillOwned() && retiredAny) {
+          const refreshed = await loadAccountList();
+          if (stillOwned()) publish(accountListState(refreshed));
+        }
+        return;
+      }
+      if (!nextList || !stillOwned()) return;
+      publish({
+        ...accountListState(nextList),
+        session: undefined,
+        lockedSession: target,
+        home: undefined,
+        homeStatus: "",
+        homeLoading: false,
+        pushRegistration: undefined,
+        lastPushNotification: undefined,
+        pushStatus: "",
+        pushLoading: false,
+        status: copy.sessionLockedStatus,
+      });
       return;
     }
-    if (
-      startOwner !== startLifecycleEpoch ||
-      expectedEpoch !== sessionLifecycleEpoch
-    ) {
-      return;
+    if (retiredAny && stillOwned()) {
+      const refreshed = await loadAccountList();
+      if (stillOwned()) publish(accountListState(refreshed));
     }
-    invalidateSessionLifecycle();
-    publish({
-      ...accountListState(nextList),
-      session: undefined,
-      lockedSession: target,
-      home: undefined,
-      homeStatus: "",
-      homeLoading: false,
-      status: copy.sessionLockedStatus,
-    });
   }
 
   async function signOutAccountInternal(
@@ -3554,6 +3656,8 @@ export function createMobileClientController<Home = unknown>(
     currentSession: MobileSession | undefined,
   ) {
     const wasLocked = Boolean(state.lockedSession && !state.session);
+    const previousLockedSession = wasLocked ? state.lockedSession : undefined;
+    const previousActiveAccountId = state.activeAccountId;
     const currentPushRegistration = state.pushRegistration;
     const pushGenBeforeSignOut = pushRegistrationGeneration;
     const startOwner = startLifecycleEpoch;
@@ -3575,6 +3679,9 @@ export function createMobileClientController<Home = unknown>(
     connectionAbortController?.abort();
     connectionAbortController = undefined;
     const signOutEpoch = invalidateSessionLifecycle();
+    const ownsSignOut = () =>
+      startOwner === startLifecycleEpoch &&
+      signOutEpoch === sessionLifecycleEpoch;
     publish({
       connectPayload: undefined,
       roundtripVerified: false,
@@ -3583,7 +3690,10 @@ export function createMobileClientController<Home = unknown>(
       connectionError: undefined,
       pendingRoute: undefined,
       session: undefined,
-      lockedSession: undefined,
+      // Keep the lock screen active while removing a locked account so
+      // remaining saved accounts never flash unlocked during storage or
+      // network sign-out cleanup.
+      ...(wasLocked ? {} : { lockedSession: undefined }),
       signInLoading: false,
       unlockLoading: false,
       addingAccount: false,
@@ -3645,10 +3755,43 @@ export function createMobileClientController<Home = unknown>(
       retired = outcome.retired;
     } catch (error) {
       const currentList = await loadAccountList();
-      publish({
-        ...accountListState(currentList),
-        status: mobileErrorMessage(error, copy.signOutFailedStatus),
-      });
+      if (ownsSignOut()) {
+        if (wasLocked) {
+          const stillPresent = Boolean(
+            previousLockedSession &&
+              (previousActiveAccountId
+                ? currentList.accounts.some(
+                    (row) => row.id === previousActiveAccountId,
+                  )
+                : currentList.accounts.length > 0),
+          );
+          if (stillPresent) {
+            publish({
+              ...accountListState(currentList),
+              lockedSession: previousLockedSession,
+              status: mobileErrorMessage(error, copy.signOutFailedStatus),
+            });
+          } else if (currentList.accounts.length > 0) {
+            await lockRemainingAccountAfterSignOut(
+              currentList,
+              true,
+              signOutEpoch,
+              startOwner,
+            );
+          } else {
+            publish({
+              ...accountListState(currentList),
+              lockedSession: undefined,
+              status: mobileErrorMessage(error, copy.signOutFailedStatus),
+            });
+          }
+        } else {
+          publish({
+            ...accountListState(currentList),
+            status: mobileErrorMessage(error, copy.signOutFailedStatus),
+          });
+        }
+      }
       await settleWithin(
         Promise.allSettled([
           listenerCleanup,
@@ -3660,9 +3803,7 @@ export function createMobileClientController<Home = unknown>(
       );
       throw error;
     }
-    publish({ ...accountListState(list), status: copy.signedOutStatus });
-    notifyAccountScopesRetired(retired, "signed-out");
-    await settleWithin(
+    const cleanup = settleWithin(
       Promise.allSettled([
         listenerCleanup,
         pushCleanup,
@@ -3671,22 +3812,96 @@ export function createMobileClientController<Home = unknown>(
       ]),
       signOutCleanupTimeoutMs,
     );
-    // Continue with the most recently used remaining account only when this
-    // controller still owns the lifecycle (stop() has not been called).
-    if (
-      startOwner !== startLifecycleEpoch ||
-      signOutEpoch !== sessionLifecycleEpoch
-    ) {
+    if (!ownsSignOut()) {
+      notifyAccountScopesRetired(retired, "signed-out");
+      await cleanup;
       return;
     }
-    const next = list.accounts[0];
-    if (next && !state.session && !state.lockedSession && !state.addingAccount) {
-      await continueWithSavedAccountAfterSignOut(
-        next.id,
+    if (list.accounts.length === 0) {
+      publish({
+        ...accountListState(list),
+        session: undefined,
+        lockedSession: undefined,
+        status: copy.signedOutStatus,
+      });
+      notifyAccountScopesRetired(retired, "signed-out");
+      await cleanup;
+      return;
+    }
+    if (wasLocked || sessionUnlockMode(options) !== "off") {
+      notifyAccountScopesRetired(retired, "signed-out");
+      const lockOutcome = await lockRemainingAccountAfterSignOut(
+        list,
         wasLocked,
         signOutEpoch,
         startOwner,
       );
+      if (
+        lockOutcome === "locked" ||
+        lockOutcome === "superseded" ||
+        lockOutcome === "failed"
+      ) {
+        await cleanup;
+        return;
+      }
+      if (lockOutcome === "empty") {
+        if (ownsSignOut()) {
+          const refreshed = await loadAccountList();
+          if (ownsSignOut()) {
+            publish({
+              ...accountListState(refreshed),
+              session: undefined,
+              lockedSession: undefined,
+              status: copy.signedOutStatus,
+            });
+          }
+        }
+        await cleanup;
+        return;
+      }
+      if (ownsSignOut()) {
+        const refreshed = await loadAccountList();
+        if (ownsSignOut()) {
+          publish({
+            ...accountListState(refreshed),
+            session: undefined,
+            lockedSession: undefined,
+            status: copy.signedOutStatus,
+          });
+        }
+      }
+      await cleanup;
+      if (
+        !ownsSignOut() ||
+        state.session ||
+        state.lockedSession ||
+        state.addingAccount
+      ) {
+        return;
+      }
+      const next = (await loadAccountList()).accounts[0];
+      if (
+        next &&
+        ownsSignOut() &&
+        !state.session &&
+        !state.lockedSession &&
+        !state.addingAccount
+      ) {
+        await controller.switchAccount(next.id);
+      }
+      return;
+    }
+    publish({ ...accountListState(list), status: copy.signedOutStatus });
+    notifyAccountScopesRetired(retired, "signed-out");
+    await cleanup;
+    // Continue with the most recently used remaining account only when this
+    // controller still owns the lifecycle (stop() has not been called).
+    if (!ownsSignOut()) {
+      return;
+    }
+    const next = list.accounts[0];
+    if (next && !state.session && !state.lockedSession && !state.addingAccount) {
+      await controller.switchAccount(next.id);
     }
   }
 
@@ -3782,9 +3997,16 @@ export function createMobileClientController<Home = unknown>(
       });
       return;
     }
-    // The app-wide lock still applies: a locked app stays locked and the
-    // unlock opens the account just chosen.
-    if (state.lockedSession && !state.session) {
+    // Keep pre-existing persisted accounts locked until explicitly unlocked or
+    // freshly signed into in this controller lifecycle, and keep the app-wide
+    // lock in place whenever a locked session is active.
+    const lockedApp = Boolean(state.lockedSession && !state.session);
+    const mustLock =
+      lockedApp ||
+      (!unlockedAccountIds.has(accountId) &&
+        (await shouldLockRestoredSession(options, target)));
+    if (!ownsSwitch()) return;
+    if (mustLock || (state.lockedSession && !state.session)) {
       const previousVisibleActiveId = state.activeAccountId;
       let list: MobileAccountList | undefined;
       try {
@@ -3857,6 +4079,9 @@ export function createMobileClientController<Home = unknown>(
         }
         return;
       }
+      const previousSession = state.session;
+      const previousPushRegistration = state.pushRegistration;
+      const previousPushGeneration = pushRegistrationGeneration;
       invalidateSessionLifecycle();
       advanceConnectionEpoch(
         switchOptions.fromStartupDrain ? "startup-drain" : "external",
@@ -3866,6 +4091,7 @@ export function createMobileClientController<Home = unknown>(
       connectionAbortController = undefined;
       publish({
         ...accountListState(list),
+        session: undefined,
         addingAccount: false,
         discovery: undefined,
         connectPayload: undefined,
@@ -3876,9 +4102,31 @@ export function createMobileClientController<Home = unknown>(
         unlockLoading: false,
         home: undefined,
         homeStatus: "",
+        homeLoading: false,
+        pushRegistration: undefined,
+        lastPushNotification: undefined,
+        pushStatus: "",
+        pushLoading: false,
         lockedSession: target,
         status: copy.sessionLockedStatus,
       });
+      if (previousSession) {
+        const listenerCleanup = stopPushEventListeners();
+        const pushCleanup = enqueuePushOperation(async () => {
+          if (previousPushRegistration) {
+            await unregisterPusherIfUnowned(
+              previousSession,
+              previousPushRegistration,
+              previousPushGeneration,
+            );
+          }
+          await flushOrphanedDeferredPushers();
+        });
+        await settleWithin(
+          Promise.allSettled([listenerCleanup, pushCleanup]),
+          signOutCleanupTimeoutMs,
+        );
+      }
       return;
     }
     // Prepare and refresh the target before committing activeAccountId or
@@ -3897,6 +4145,7 @@ export function createMobileClientController<Home = unknown>(
         fromStartupDrain: switchOptions.fromStartupDrain,
         expectedExternalConnectionEpoch: switchExpectedExternalConnectionEpoch,
         expectedSignInOperationEpoch: switchExpectedSignInEpoch,
+        markUnlockedAccountId: accountId,
       },
     );
   }
@@ -4121,47 +4370,68 @@ export function createMobileClientController<Home = unknown>(
           | undefined;
         if (
           startEpoch === sessionLifecycleEpoch &&
-          startActivationAttempt === sessionActivationAttempt &&
-          existingSession
+          startActivationAttempt === sessionActivationAttempt
         ) {
-          const shouldLock = await shouldLockRestoredSession(
-            options,
-            existingSession,
-          );
-          if (!ownsStart()) return;
-          if (
-            startEpoch === sessionLifecycleEpoch &&
-            startActivationAttempt === sessionActivationAttempt
-          ) {
-            if (shouldLock) {
-              publish({
-                lockedSession: existingSession,
-                status: copy.sessionLockedStatus,
-              });
-            } else if (mobileSessionNeedsRefresh(existingSession)) {
-              // Do not block reading cold-launch connect/OIDC callbacks behind
-              // a slow or failing network refresh of an older saved session.
-              pendingRestoration = activateSession(
-                existingSession,
-                copy.sessionRestoredStatus,
-                startEpoch,
-                {
-                  deferBackgroundTasks: true,
-                  preservePendingConnect: true,
-                },
-              );
-            } else {
-              const activation = await activateSession(
-                existingSession,
-                copy.sessionRestoredStatus,
-                startEpoch,
-                {
-                  deferBackgroundTasks: true,
-                  preservePendingConnect: true,
-                },
-              );
-              backgroundTasks = activation.backgroundTasks;
+          if (existingSession) {
+            const shouldLock = await shouldLockRestoredSession(
+              options,
+              existingSession,
+            );
+            if (!ownsStart()) return;
+            if (
+              startEpoch === sessionLifecycleEpoch &&
+              startActivationAttempt === sessionActivationAttempt
+            ) {
+              if (shouldLock) {
+                publish({
+                  session: undefined,
+                  home: undefined,
+                  homeStatus: "",
+                  homeLoading: false,
+                  pushRegistration: undefined,
+                  lastPushNotification: undefined,
+                  pushStatus: "",
+                  pushLoading: false,
+                  lockedSession: existingSession,
+                  status: copy.sessionLockedStatus,
+                });
+              } else if (mobileSessionNeedsRefresh(existingSession)) {
+                // Do not block reading cold-launch connect/OIDC callbacks behind
+                // a slow or failing network refresh of an older saved session.
+                pendingRestoration = activateSession(
+                  existingSession,
+                  copy.sessionRestoredStatus,
+                  startEpoch,
+                  {
+                    deferBackgroundTasks: true,
+                    preservePendingConnect: true,
+                    markUnlockedAccountId: accountList.activeAccountId,
+                  },
+                );
+              } else {
+                const activation = await activateSession(
+                  existingSession,
+                  copy.sessionRestoredStatus,
+                  startEpoch,
+                  {
+                    deferBackgroundTasks: true,
+                    preservePendingConnect: true,
+                    markUnlockedAccountId: accountList.activeAccountId,
+                  },
+                );
+                backgroundTasks = activation.backgroundTasks;
+              }
             }
+          } else if (
+            accountList.accounts.length > 0 &&
+            sessionUnlockMode(options) !== "off"
+          ) {
+            await lockFirstRemainingSavedAccountOnStart(
+              accountList.accounts,
+              startEpoch,
+              startActivationAttempt,
+              ownsStart,
+            );
           }
         }
 
@@ -4323,6 +4593,7 @@ export function createMobileClientController<Home = unknown>(
       activeSignInEpoch = undefined;
       connectionAbortController?.abort();
       connectionAbortController = undefined;
+      unlockedAccountIds.clear();
       invalidateSessionLifecycle();
       void enqueuePushOperation(() => flushOrphanedDeferredPushers());
       if (state.unlockLoading || state.signInLoading) {
@@ -4546,20 +4817,21 @@ export function createMobileClientController<Home = unknown>(
           void revokeSessionBestEffort(session);
           return;
         }
-        if (
-          !(await commitSignedInSession(
-            session,
-            completionEpoch,
-            isCurrentPasswordSignIn,
-          ))
-        ) {
+        const committedRow = await commitSignedInSession(
+          session,
+          completionEpoch,
+          isCurrentPasswordSignIn,
+        );
+        if (!committedRow) {
           void revokeSessionBestEffort(session);
           return;
         }
         if (!isCurrentPasswordSignIn()) {
           return;
         }
-        await activateSession(session, copy.signedInStatus, completionEpoch);
+        await activateSession(session, copy.signedInStatus, completionEpoch, {
+          markUnlockedAccountId: committedRow.id,
+        });
       } catch (error) {
         if (
           mySignInEpoch === signInOperationEpoch &&
@@ -4616,14 +4888,19 @@ export function createMobileClientController<Home = unknown>(
           void revokeSessionBestEffort(session);
           return;
         }
-        if (
-          !(await commitSignedInSession(session, completionEpoch, isStillValid))
-        ) {
+        const committedRow = await commitSignedInSession(
+          session,
+          completionEpoch,
+          isStillValid,
+        );
+        if (!committedRow) {
           void revokeSessionBestEffort(session);
           return;
         }
         if (!isStillValid()) return;
-        await activateSession(session, copy.signedInStatus, completionEpoch);
+        await activateSession(session, copy.signedInStatus, completionEpoch, {
+          markUnlockedAccountId: committedRow.id,
+        });
       } catch (error) {
         if (isStillValid()) {
           publish({
@@ -4678,6 +4955,7 @@ export function createMobileClientController<Home = unknown>(
               expectedAttempt: myActivationAttempt,
               preservePendingConnect: true,
               unlockAttemptEpoch: myUnlockEpoch,
+              markUnlockedAccountId: unlockAccountId,
             },
           );
           return;
@@ -4696,6 +4974,7 @@ export function createMobileClientController<Home = unknown>(
           expectedAttempt: myActivationAttempt,
           preservePendingConnect: true,
           unlockAttemptEpoch: myUnlockEpoch,
+          markUnlockedAccountId: unlockAccountId,
         });
       } catch (error) {
         if (ownsUnlock()) {
@@ -5393,7 +5672,7 @@ async function shouldLockRestoredSession(
       if (!available) return false;
     }
   }
-  return Boolean(session.accessToken);
+  return Boolean(session.accessToken || session.refreshToken);
 }
 
 function sessionUnlockMode(
