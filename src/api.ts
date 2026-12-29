@@ -109,7 +109,10 @@ export function createMobileApiClient(input: {
         `${input.session.tokenType} ${input.session.accessToken}`,
       );
     }
-    const effectiveRedirect = init.redirect ?? "error";
+    // Authenticated Host API requests must never forward bearer credentials
+    // through a redirect, including when a caller asks Fetch to follow it.
+    const effectiveRedirect =
+      init.redirect === "follow" ? "error" : (init.redirect ?? "error");
     const requestInit: RequestInit & { maxRedirections?: number } = {
       ...init,
       headers,

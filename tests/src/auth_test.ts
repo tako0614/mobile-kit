@@ -220,6 +220,8 @@ test("signInWithMobilePassword stores the host session", async () => {
     nativeBridge: bridge,
     password: "secret",
     fetch: async (_input, init) => {
+      expect(init?.redirect).toBe("error");
+      expect(init?.maxRedirections).toBe(0);
       expect(await new Response(init?.body).json()).toEqual({
         password: "secret",
       });
@@ -727,6 +729,10 @@ test("isOidcCallbackPayload and isOidcCallbackPayloadForAdapter detect callback 
 function oidcFetch(): FetchLike {
   return async (input, init) => {
     const url = String(input);
+    if (url.endsWith("/oauth/token")) {
+      expect(init?.redirect).toBe("error");
+      expect(init?.maxRedirections).toBe(0);
+    }
     if (url.endsWith("/.well-known/openid-configuration")) {
       return new Response(
         JSON.stringify({
@@ -882,6 +888,7 @@ function dualStoreBridge(): NativeBridge {
 
 test("revokeMobileOidcSession revokes both tokens at the session issuer's endpoint", async () => {
   const requests: Array<{ url: string; body: URLSearchParams }> = [];
+  const requestOptions: Array<RequestInit & { maxRedirections?: number }> = [];
   const revoked = await revokeMobileOidcSession({
     session: {
       hostUrl: "https://host.example",
@@ -903,6 +910,7 @@ test("revokeMobileOidcSession revokes both tokens at the session issuer's endpoi
           revocation_endpoint: "https://accounts.example/oauth/revoke",
         });
       }
+      requestOptions.push(init ?? {});
       requests.push({ url, body: new URLSearchParams(String(init?.body)) });
       return new Response(null, { status: 200 });
     },
@@ -911,6 +919,10 @@ test("revokeMobileOidcSession revokes both tokens at the session issuer's endpoi
   expect(requests.map((request) => request.url)).toEqual([
     "https://accounts.example/oauth/revoke",
     "https://accounts.example/oauth/revoke",
+  ]);
+  expect(requestOptions.map((init) => [init.redirect, init.maxRedirections])).toEqual([
+    ["error", 0],
+    ["error", 0],
   ]);
   expect(requests.map((request) => Object.fromEntries(request.body))).toEqual([
     { token: "refresh-1", token_type_hint: "refresh_token", client_id: "takos-mobile-host-example" },

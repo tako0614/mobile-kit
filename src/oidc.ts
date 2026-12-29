@@ -244,6 +244,8 @@ export async function exchangeOidcCode(
   });
   const response = await fetcher(tokenEndpoint, {
     method: "POST",
+    redirect: "error",
+    maxRedirections: 0,
     headers: {
       accept: "application/json",
       "content-type": "application/x-www-form-urlencoded",

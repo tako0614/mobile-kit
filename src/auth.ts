@@ -356,6 +356,8 @@ export async function revokeMobileHostSession(
     hostSessionEndpoint(input.session.hostUrl, path),
     {
       method: "POST",
+      redirect: "error",
+      maxRedirections: 0,
       headers: {
         accept: "application/json",
         authorization: `${input.session.tokenType} ${input.session.accessToken}`,
@@ -451,6 +453,8 @@ export async function revokeMobileOidcSession(
   for (const [token, hint] of tokens) {
     const response = await fetcher(revocationUrl.toString(), {
       method: "POST",
+      redirect: "error",
+      maxRedirections: 0,
       headers: {
         accept: "application/json",
         "content-type": "application/x-www-form-urlencoded",
@@ -518,6 +522,8 @@ export async function refreshMobileSession(
   const fetcher = input.fetch ?? globalThis.fetch.bind(globalThis);
   const response = await fetcher(metadata.token_endpoint, {
     method: "POST",
+    redirect: "error",
+    maxRedirections: 0,
     headers: {
       accept: "application/json",
       "content-type": "application/x-www-form-urlencoded",
@@ -841,6 +847,8 @@ async function exchangeHostSession(input: {
     hostSessionEndpoint(input.hostUrl, input.path),
     {
       method: "POST",
+      redirect: "error",
+      maxRedirections: 0,
       headers: {
         accept: "application/json",
         "content-type": "application/json",

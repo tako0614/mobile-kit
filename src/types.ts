@@ -193,7 +193,7 @@ export interface OidcTokenResponse {
 
 export type FetchLike = (
   input: RequestInfo | URL,
-  init?: RequestInit,
+  init?: RequestInit & { maxRedirections?: number },
 ) => Promise<Response>;
 
 export interface NativeBridgeCapabilities {

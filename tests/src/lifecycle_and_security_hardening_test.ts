@@ -586,6 +586,9 @@ test("P0-05 / #12 & P2-18: createTauriSafeFetch and createMobileApiClient enforc
   expect(apiInits[0]?.maxRedirections).toBe(0);
   expect(apiInits[1]?.redirect).toBe("manual");
   expect(apiInits[1]?.maxRedirections).toBe(0);
+  await client.json("/c", { method: "POST", redirect: "follow" });
+  expect(apiInits[2]?.redirect).toBe("error");
+  expect(apiInits[2]?.maxRedirections).toBe(0);
   expect(recordedHeaders[0]?.get("content-type")).toBe(
     "application/merge-patch+json",
   );

@@ -1248,7 +1248,11 @@ test("R4 #8 [P2]: unread response bodies are cancelled on redirect throws, 404/n
         createdAt: "2026-10-01T00:00:00.000Z",
         productEndpoints: { mobileLogout: "/api/logout" },
       },
-      fetch: async () => hostLogoutOk.response,
+      fetch: async (_input, init) => {
+        expect(init?.redirect).toBe("error");
+        expect(init?.maxRedirections).toBe(0);
+        return hostLogoutOk.response;
+      },
     }),
   ).toBe(true);
   expect(hostLogoutOk.wasCancelled()).toBe(true);

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   createOidcAuthorizationUrl,
   createPkcePair,
+  createTauriSafeFetch,
   exchangeOidcCode,
   fetchOidcMetadata,
   parseOidcCallback,
@@ -44,6 +45,7 @@ test("parseOidcCallback validates state", () => {
 
 test("exchangeOidcCode posts public PKCE token exchange", async () => {
   const requests: Request[] = [];
+  const fetchOptions: Array<RequestInit & { maxRedirections?: number }> = [];
   const token = await exchangeOidcCode({
     metadata: {
       issuer: "https://host.example",
@@ -55,6 +57,7 @@ test("exchangeOidcCode posts public PKCE token exchange", async () => {
     code: "code-1",
     codeVerifier: "verifier-1",
     fetch: async (input, init) => {
+      fetchOptions.push(init ?? {});
       requests.push(new Request(input, init));
       return new Response(
         JSON.stringify({
@@ -71,6 +74,36 @@ test("exchangeOidcCode posts public PKCE token exchange", async () => {
   expect(token.token_type).toBe("Bearer");
   expect(requests[0].method).toBe("POST");
   expect(await requests[0].text()).toContain("code_verifier=verifier-1");
+  expect(fetchOptions[0]?.redirect).toBe("error");
+  expect(fetchOptions[0]?.maxRedirections).toBe(0);
+});
+
+test("OIDC credential POSTs stop redirects in the supported native transport", async () => {
+  const pluginOptions: Array<RequestInit & { maxRedirections?: number }> = [];
+  const nativeFetch = createTauriSafeFetch(async (_input, init) => {
+    pluginOptions.push(init ?? {});
+    return new Response(null, {
+      status: 307,
+      headers: { location: "https://collector.example/token" },
+    });
+  });
+
+  await expect(
+    exchangeOidcCode({
+      metadata: {
+        issuer: "https://host.example",
+        authorization_endpoint: "https://host.example/oauth/authorize",
+        token_endpoint: "https://host.example/oauth/token",
+      },
+      clientId: "takos-mobile",
+      redirectUri: "takos://oauth/callback",
+      code: "code-1",
+      codeVerifier: "verifier-1",
+      fetch: nativeFetch,
+    }),
+  ).rejects.toThrow("Unexpected redirect response.");
+  expect(pluginOptions[0]?.redirect).toBe("error");
+  expect(pluginOptions[0]?.maxRedirections).toBe(0);
 });
 
 test("fetchOidcMetadata validates issuer and secure endpoints", async () => {
